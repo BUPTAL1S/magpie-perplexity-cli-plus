@@ -1,31 +1,21 @@
 // OpenAI chat completions on top of the CLI.
-import { createHash, randomUUID } from "node:crypto";
-import { build, buildNext, forcedTool, RequestError, textOf, toolsOf } from "./prompt.mjs";
+import { randomUUID } from "node:crypto";
+import { build, buildNext, forcedTool, RequestError } from "./prompt.mjs";
+import { createSessions } from "./sessions.mjs";
 import { readCalls } from "./toolcalls.mjs";
 import { CliError } from "./cli.mjs";
 
-const SESSION_MS = 60 * 60_000, SESSIONS = 64;
 const FIX = {
   cloud: "CORRECTION: an earlier attempt was stopped because it used the remote sandbox's own tools. That output was thrown away. Run nothing yourself except `cat` on attached context files, if there are any. For anything on the user's computer, write a <tool_call> block.",
-  unread: "CORRECTION: an earlier attempt did not read every attached context file to its last line. Read each one completely with its own `cat` command first.",
+  unread: "CORRECTION: an earlier attempt did not read every part of the attached file. Run every listed command first, one per tool call.",
   call: (why) => `CORRECTION: your last reply's tool request could not be used (${why}). Write the reply again; each request must be one valid <tool_call>{"name":"...","arguments":{...}}</tool_call> block using a listed tool and its schema.`,
   none: "CORRECTION: this turn requires a client tool request, and your last reply had none. Reply with the <tool_call> block.",
 };
 
 const estimate = (s) => { let wide = 0; for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0x2e7f) wide++; return Math.ceil(wide / 1.5 + (s.length - wide) / 4); };
 
-function canon(m) {
-  const calls = (m.tool_calls ?? []).map((c) => {
-    let a = c.function?.arguments ?? "";
-    try { a = JSON.stringify(typeof a === "string" ? JSON.parse(a) : a); } catch { /* as sent */ }
-    return [c.id, c.function?.name, a];
-  });
-  return [m.role, textOf(m.content).trim(), calls, m.tool_call_id ?? null];
-}
-const keyOf = (head, messages) => createHash("sha256").update(JSON.stringify([head, messages.map(canon)])).digest("hex");
-
 export function createChat({ cli, models, limitOf, onSession = () => {}, blocked = () => null }) {
-  const sessions = new Map(); // conversation so far → the cloud session that holds it
+  const sessions = createSessions();
 
   async function complete(body, signal, onText) {
     const stop = blocked();
@@ -38,25 +28,23 @@ export function createChat({ cli, models, limitOf, onSession = () => {}, blocked
     const maxChars = limitOf(id);
     const { tools, chars } = build(body, { maxChars }); // checks the size even when a session is resumed
     const need = tools.length > 0 && (body.tool_choice === "required" || forcedTool(body.tool_choice));
-    const head = [id, effort, toolsOf(body.tools)];
     const msgs = body.messages;
+    const key = `${id} ${effort}`;
+    const prior = sessions.take(key, body);
 
-    let prior;
-    const cut = msgs.findLastIndex((m) => m.role === "assistant") + 1;
-    if (cut > 0 && cut < msgs.length && msgs.slice(cut).every((m) => ["user", "tool", "function"].includes(m.role))) {
-      const k = keyOf(head, msgs.slice(0, cut));
-      prior = sessions.get(k);
-      sessions.delete(k); // a session goes on once; a regenerated reply starts afresh
-      if (prior && Date.now() - prior.at > SESSION_MS) prior = undefined;
-    }
-
-    let fix = "", resume = prior?.threadId, names = prior?.names ?? [], fresh = prior ? msgs.slice(cut) : null, result;
+    let fix = "", resume = prior.session?.threadId, names = prior.session?.names ?? [], fresh = prior.fresh, changes = prior.changes, result;
     for (let attempt = 0; ; attempt++) {
-      let ask = resume ? buildNext(body, fresh, fix) : null;
-      if (!ask) { ask = build(body, { maxChars, fix }); resume = undefined; names = ask.files.map((f) => f.name); }
+      let ask;
+      if (resume) {
+        ask = buildNext(body, { fresh, changes, fix, seq: names.length });
+        names = [...names, ...ask.files.map((f) => f.name)];
+      } else {
+        ask = build(body, { maxChars, fix });
+        names = ask.files.map((f) => f.name);
+      }
       let why;
       try {
-        result = await cli.run({ text: ask.text, files: ask.files, names, model: id, effort, resume, signal, onText: tools.length || ask.files.length ? undefined : onText });
+        result = await cli.run({ text: ask.text, files: ask.files, names, model: id, effort, resume, signal, onText: tools.length ? undefined : onText });
       } catch (e) {
         // a device or an unknown failure is never tried again: the prompt may already have run
         if (attempt || e.code !== "cloud_tool_used") throw e;
@@ -76,15 +64,14 @@ export function createChat({ cli, models, limitOf, onSession = () => {}, blocked
       if (why || (need && !read.calls.length)) {
         if (attempt) throw new CliError(why ? `The model's tool call was unusable after a retry (${why}). / 工具调用无法解析，重试后仍然如此。` : "The model did not call the required tool, even after a retry. / 模型没有按要求调用工具，重试后仍然如此。", why ? "tool_call_unreadable" : "tool_call_missing");
         fix = why ? FIX.call(why) : FIX.none;
-        resume = result.threadId; fresh = [];
+        resume = result.threadId; fresh = []; changes = "";
         continue;
       }
       if (!read.calls.length && !read.text) throw new CliError("Perplexity returned an empty answer. / Perplexity 返回了空回答。", "empty_answer");
       const calls = body.parallel_tool_calls === false ? read.calls.slice(0, 1) : read.calls;
       const message = { role: "assistant", content: read.text || null, ...(calls.length ? { tool_calls: calls } : {}) };
       if (result.threadId && calls.length === read.calls.length) {
-        sessions.set(keyOf(head, [...msgs, message]), { threadId: result.threadId, names, at: Date.now() });
-        if (sessions.size > SESSIONS) sessions.delete(sessions.keys().next().value);
+        sessions.put(key, body, message, result.threadId, names);
       }
       const prompt = estimate(JSON.stringify(msgs)) + estimate(JSON.stringify(tools)), out = estimate(JSON.stringify(message));
       return { id: `chatcmpl-${randomUUID()}`, model: id, message, chars, finish: calls.length ? "tool_calls" : "stop",

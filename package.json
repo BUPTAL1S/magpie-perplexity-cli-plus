@@ -1,6 +1,6 @@
 {
   "name": "magpie-perplexity-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Unofficial Magpie provider plugin that runs the official Perplexity CLI, with client-side tool calls",
   "type": "module",
@@ -12,6 +12,7 @@
     "cli.mjs",
     "guard.mjs",
     "prompt.mjs",
+    "sessions.mjs",
     "toolcalls.mjs",
     "cli-config.toml",
     "README.md",

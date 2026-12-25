@@ -39,7 +39,11 @@ export function locate(given, env = process.env) {
   }
   return null;
 }
-export const cliError = (code) => new CliError(KNOWN[code]?.[1] ?? `Perplexity CLI failed / 运行失败 (${/^[a-z_]{1,40}$/.test(code ?? "") ? code : "unknown"})`, code ?? "cli_failed", KNOWN[code]?.[0] ?? 502);
+// `detail` is the CLI's own error text (never the prompt or the answer), cut short and with paths removed.
+export const cliError = (code, detail = "") => {
+  const said = String(detail).replace(/(~|\/)[^\s，。：）]*\/[^\s，。：）]*/g, "<path>").slice(0, 200);
+  return new CliError(KNOWN[code]?.[1] ?? `Perplexity CLI failed / 运行失败 (${/^[a-z_]{1,40}$/.test(code ?? "") ? code : "unknown"})${said ? `: ${said}` : ""}`, code ?? "cli_failed", KNOWN[code]?.[0] ?? 502);
+};
 
 export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, timeoutMs = 600_000, configFile }) {
   const children = new Set();
@@ -130,7 +134,8 @@ export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, tim
       timer = setTimeout(() => halt(new CliError(`No answer within ${Math.round(timeoutMs / 1000)} s; stopped. / Perplexity 超时，已停止。`, "timeout", 504)), timeoutMs + 5000);
       child.stdin.end(text);
       const answers = new Map(), seen = new Set();
-      let failCode;
+      const marks = files.flatMap((f) => f.marks);
+      let failCode, detail;
       for await (const line of readline.createInterface({ input: child.stdout, crlfDelay: Infinity })) {
         if (failure || !line.trim()) continue;
         let e;
@@ -144,21 +149,22 @@ export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, tim
         const item = e.item;
         if (item?.kind === "answer_markdown") {
           answers.set(item.id, item.markdown ?? "");
-          onText?.([...answers.values()].join("\n\n"));
+          // nothing is passed on until every part of the attachment has been seen read
+          if (marks.every((m) => seen.has(m))) onText?.([...answers.values()].join("\n\n"));
         } else if (item?.kind === "step") {
-          for (const d of item.detail ?? []) if (d.kind === "output") for (const f of files) if (String(d.text).includes(f.mark)) seen.add(f.name);
+          for (const d of item.detail ?? []) if (d.kind === "output") for (const m of marks) if (String(d.text).includes(m)) seen.add(m);
         }
         if (e.type === "turn.completed") ended = "completed";
         if (e.type === "turn.cancelled") ended = "cancelled";
         if (e.type === "turn.failed") { ended = "failed"; failCode ??= e.error?.code ?? (e.status === "exhausted" ? "credits_exhausted" : "turn_failed"); }
-        if (e.type === "error") failCode ??= e.code;
+        if (e.type === "error") { failCode ??= e.code; detail ??= typeof e.error === "string" ? e.error : e.error?.message; }
       }
       const { failed, code } = await child.gone;
       if (failure) { stopped = true; throw failure; }
       if (failed) throw missing(locate(bin));
       if (code === 124) throw new CliError("No answer in time; stopped. / Perplexity 超时，已停止。", "timeout", 504);
-      if (failCode || code !== 0 || ended !== "completed") throw cliError(failCode ?? "turn_incomplete");
-      return { answer: [...answers.values()].join("\n\n").trim(), threadId, unread: files.filter((f) => !seen.has(f.name)).map((f) => f.name) };
+      if (failCode || code !== 0 || ended !== "completed") throw cliError(failCode ?? "turn_incomplete", detail);
+      return { answer: [...answers.values()].join("\n\n").trim(), threadId, unread: marks.filter((m) => !seen.has(m)) };
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);

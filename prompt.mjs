@@ -1,8 +1,10 @@
-// Turns an OpenAI chat request into one text prompt plus, when it is long, attachment parts.
+// Turns an OpenAI chat request into one text prompt plus, when it is long, one attachment read in parts.
 import { randomBytes } from "node:crypto";
 
 export const INLINE_CHARS = 38_000; // the CLI turns stdin over 40,000 characters into a file by itself
-export const PART_CHARS = 24_000;
+// One cloud tool call shows about 10,000 tokens and silently drops the middle of anything longer.
+// A part is sized by a deliberately high estimate: a wide character 1 token, any other 0.4.
+export const PART_TOKENS = 8_500;
 
 export class RequestError extends Error {
   constructor(message, code = "invalid_request", status = 400) {
@@ -28,6 +30,9 @@ export function toolsOf(tools) {
   return (Array.isArray(tools) ? tools : []).map((t) => t?.function ?? t).filter((f) => typeof f?.name === "string" && f.name)
     .map((f) => ({ name: f.name, description: String(f.description ?? ""), parameters: f.parameters ?? f.input_schema ?? { type: "object", properties: {} } }));
 }
+
+export const isSystem = (m) => m.role === "system" || m.role === "developer";
+export const systemOf = (messages) => messages.filter(isSystem).map((m) => textOf(m.content)).join("\n\n");
 
 export function forcedTool(choice) {
   return choice && typeof choice === "object" ? choice.function?.name ?? choice.name : undefined;
@@ -73,38 +78,81 @@ export function protocol(tools, choice) {
   ].join("\n");
 }
 
-function schemas(tools) {
-  return `Client tool definitions:\n${tools.map((t) => JSON.stringify(t)).join("\n")}`;
-}
+export const tokensOf = (s) => { let wide = 0; for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0x2e7f) wide++; return wide + (s.length - wide) * 0.4; };
 
-function splitParts(text) {
+// Cuts at a line end when there is one in the second half of a part, never inside a surrogate pair.
+export function splitParts(text) {
   const parts = [];
-  for (let i = 0; i < text.length;) {
-    let end = Math.min(text.length, i + PART_CHARS);
-    if (end < text.length) {
-      const nl = text.lastIndexOf("\n", end);
-      if (nl > i + PART_CHARS / 2) end = nl + 1;
-      else if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--; // keep surrogate pairs whole
+  let start = 0, size = 0, line = 0, lineSize = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i), w = c > 0x2e7f ? 1 : 0.4;
+    if (size + w > PART_TOKENS) {
+      let end = lineSize > PART_TOKENS / 2 ? line : i;
+      if (end === i && c >= 0xdc00 && c <= 0xdfff) end--;
+      parts.push(text.slice(start, end));
+      size = tokensOf(text.slice(end, i));
+      start = end; lineSize = 0;
     }
-    parts.push(text.slice(i, end));
-    i = end;
+    size += w;
+    if (c === 10) { line = i + 1; lineSize = size; }
   }
+  if (start < text.length) parts.push(text.slice(start));
   return parts;
 }
 
-// build → { text, files: [{name, text, mark}], chars }. fix is an extra correction for a retry.
-export function build(body, { maxChars, fix = "" }) {
+// One file however long the content: the CLI takes at most 30 attachments, and ranges have no such limit.
+function attach(body, seq) {
+  const name = `context-${String(seq + 1).padStart(2, "0")}.txt`;
+  const parts = splitParts(body), marks = [], commands = [];
+  let text = "", bytes = 0;
+  parts.forEach((part, i) => {
+    const mark = `[end of part ${i + 1}/${parts.length} ${randomBytes(4).toString("hex")}]`;
+    const piece = `${part}\n${mark}\n`, size = Buffer.byteLength(piece);
+    commands.push(`tail -c +${bytes + 1} FILE | head -c ${size}`);
+    marks.push(mark);
+    text += piece;
+    bytes += size;
+  });
+  return { file: { name, text, marks }, commands };
+}
+
+// Sections go inline while they fit; the ones in `order` move to the attachment until they do.
+function pack(lead, sections, tail, order, seq) {
+  const moved = new Set();
+  let file, commands;
+  const compose = () => {
+    const guide = file ? [
+      `Part of this message is in the attached file ${file.name}. Before you reply, read all of it by running exactly these ${commands.length} commands, where FILE is that attachment's full path:\n${commands.join("\n")}\nIssue them all at once, as separate parallel tool calls in one step, one command per call: a call's output is cut when it is long. Run no other command and read no other file. Join the parts in order; a part may begin in the middle of a line.`,
+    ] : [];
+    const blocks = sections.map((s) => `== ${s.title} ==\n${moved.has(s.key) ? `(in ${file.name}, under this same heading)` : s.text}`);
+    return [...lead, ...guide, ...blocks, "== HOW TO REPLY ==", tail].join("\n\n");
+  };
+  let text = compose();
+  for (const key of order) {
+    if (text.length <= INLINE_CHARS) break;
+    if (!sections.some((s) => s.key === key && s.text.length > 1500)) continue;
+    moved.add(key);
+    ({ file, commands } = attach(sections.filter((s) => moved.has(s.key)).map((s) => `== ${s.title} ==\n${s.text}`).join("\n\n"), seq));
+    text = compose();
+  }
+  if (text.length > INLINE_CHARS) throw new RequestError("The tool names and fixed instructions are too long; nothing was sent. / 工具名称和固定说明过长，没有发送。", "context_length_exceeded");
+  return { text, files: file ? [file] : [] };
+}
+
+const schemas = (tools) => `Client tool definitions:\n${tools.map((t) => JSON.stringify(t)).join("\n")}`;
+
+// build → { text, files: [{name, text, marks}], chars, tools }. fix is an extra correction for a retry.
+export function build(body, { maxChars, fix = "", seq = 0 }) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   if (!messages.length) throw new RequestError("messages is empty. / messages 不能为空。");
   const tools = body.tool_choice === "none" ? [] : toolsOf(body.tools);
   const names = new Map();
-  const system = messages.filter((m) => ["system", "developer"].includes(m.role)).map((m) => textOf(m.content)).join("\n\n");
-  const talk = messages.filter((m) => !["system", "developer"].includes(m.role));
+  const talk = messages.filter((m) => !isSystem(m));
   let last = talk.findLastIndex((m) => m.role === "user");
   if (last < 0) last = 0;
   const rendered = talk.map((m) => renderMessage(m, names));
   const sections = [
-    { key: "system", title: "AGENT INSTRUCTIONS", text: system },
+    { key: "system", title: "AGENT INSTRUCTIONS", text: systemOf(messages) },
     { key: "tools", title: "CLIENT TOOL DEFINITIONS", text: tools.length ? schemas(tools) : "" },
     { key: "history", title: "EARLIER CONVERSATION", text: rendered.slice(0, last).join("\n\n") },
     { key: "current", title: "CURRENT TURN (reply to this)", text: rendered.slice(last).join("\n\n") },
@@ -114,49 +162,18 @@ export function build(body, { maxChars, fix = "" }) {
     throw new RequestError(`The input is ${chars} characters; the limit is ${maxChars}. Nothing was sent or cut. / 内容共 ${chars} 字符，超过上限 ${maxChars}。没有发送，也没有截断；请压缩历史或系统提示。`, "context_length_exceeded");
   }
   const tail = [protocol(tools, body.tool_choice), fix].filter(Boolean).join("\n\n");
-  const moved = new Set();
-  const compose = (files) => {
-    const guide = files.length ? [
-      `This conversation is long, so ${files.length} attached text files (${files[0].name} to ${files.at(-1).name}) hold part of it. Read every file completely, in order, before you reply. The one thing you may run is \`cat\` on those attached files, one file per command because long output gets cut. No other command, no other file.`,
-    ] : [];
-    const blocks = sections.map((s) => {
-      if (!moved.has(s.key)) return `== ${s.title} ==\n${s.text}`;
-      const own = files.filter((f) => f.key === s.key).map((f) => f.name);
-      return `== ${s.title} ==\n(in ${own.join(", ")})`;
-    });
-    return [...TEXT_RULES, ...guide, ...blocks, "== HOW TO REPLY ==", tail].join("\n\n");
-  };
-  const makeFiles = () => {
-    const files = [];
-    for (const s of sections) {
-      if (!moved.has(s.key)) continue;
-      for (const text of splitParts(s.text)) {
-        const name = `context-${String(files.length + 1).padStart(2, "0")}.txt`;
-        const mark = `[end of ${name} ${randomBytes(4).toString("hex")}]`;
-        files.push({ key: s.key, name, mark, text: `[${name}: ${s.title}]\n${text}\n${mark}\n` });
-      }
-    }
-    return files;
-  };
-  let files = [];
-  let text = compose(files);
-  for (const key of ["system", "history", "current", "tools"]) {
-    if (text.length <= INLINE_CHARS) break;
-    if (!sections.some((s) => s.key === key && s.text.length > 1500)) continue;
-    moved.add(key);
-    files = makeFiles();
-    text = compose(files);
-  }
-  if (text.length > INLINE_CHARS) throw new RequestError("The tool names and fixed instructions are too long; nothing was sent. / 工具名称和固定说明过长，没有发送。", "context_length_exceeded");
-  return { text, files, chars, tools };
+  return { ...pack(TEXT_RULES, sections, tail, ["system", "history", "current", "tools"], seq), chars, tools };
 }
 
-// The prompt for a session that already holds everything before `fresh`.
-export function buildNext(body, fresh, fix = "") {
+// The prompt for a session that already holds everything before `fresh`, apart from `changes`.
+export function buildNext(body, { fresh, changes = "", fix = "", seq = 0 }) {
   const tools = body.tool_choice === "none" ? [] : toolsOf(body.tools);
   const names = new Map();
   for (const m of body.messages) for (const c of m.tool_calls ?? []) names.set(c.id, c.function?.name);
-  const text = ["The conversation continues. The same agent instructions, client tool definitions and rules apply; run nothing yourself.",
-    fresh.map((m) => renderMessage(m, names)).join("\n\n"), "== HOW TO REPLY ==", protocol(tools, body.tool_choice), fix].filter(Boolean).join("\n\n");
-  return text.length <= INLINE_CHARS ? { text, files: [], tools } : null;
+  const sections = [
+    { key: "changes", title: "CHANGES SINCE YOUR LAST REPLY (these replace what you were told before)", text: changes },
+    { key: "current", title: "NEW MESSAGES (reply to these)", text: fresh.map((m) => renderMessage(m, names)).join("\n\n") },
+  ].filter((s) => s.text);
+  const tail = [protocol(tools, body.tool_choice), fix].filter(Boolean).join("\n\n");
+  return { ...pack(["The conversation continues. The same agent instructions, client tool definitions and rules apply, except as changed below; run nothing yourself."], sections, tail, ["changes", "current"], seq), tools };
 }

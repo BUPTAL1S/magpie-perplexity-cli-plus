@@ -1,10 +1,22 @@
 // Judges each NDJSON event: nothing may run on a device, and in the cloud only our own attachments may be read.
-const READERS = new Set(["cat", "head", "tail", "sed", "wc", "ls", "grep", "rg", "nl", "cut", "tr", "echo", "printf", "true", "cd", "do", "done", "for", "sort", "file"]);
+const READERS = new Set(["cat", "head", "tail", "sed", "wc", "ls", "grep", "rg", "nl", "cut", "tr", "echo", "printf", "true", "cd", "do", "done", "for"]);
 const HARMLESS_ITEMS = new Set(["user_message", "user_response", "note", "update", "answer_markdown", "notice"]);
+
+// sed can also write files (w) and run commands (e): only printing lines and plain substitution pass.
+function plainSed(command) {
+  for (const [, rest] of command.matchAll(/\bsed\b((?:'[^']*'|"[^"]*"|[^|;&\n'"])*)/g)) {
+    for (const [word, a, b] of rest.matchAll(/'([^']*)'|"([^"]*)"|[^\s'"]+/g)) {
+      const arg = a ?? b ?? word;
+      if (/^(-[nEr]+|-e)$/.test(arg) || /attachments\/|^context-|^\$\{?\w+\}?$/.test(arg)) continue;
+      if (!/^(\d+|\$)?(,(\d+|\$))?p$/.test(arg) && !/^s([\/|#,])(?:(?!\1)[^\n])*\1(?:(?!\1)[^\n])*\1[gpI\d]*$/.test(arg)) return false;
+    }
+  }
+  return true;
+}
 
 export function onlyReads(command, names) {
   const named = /\.perplexity\/attachments\//.test(command) || names.some((n) => command.includes(n)) || /context-(\d\d|\*|\?|\{|\$)/.test(command);
-  if (!named) return false;
+  if (!named || !plainSed(command) || /\s--pre\b/.test(command)) return false;
   const bare = command.replace(/'[^']*'/g, "Q").replace(/"((?:\\.|[^"\\])*)"/g, (_, s) => (/[`]|\$\(/.test(s) ? s : /attachments|context-/.test(s) ? s.replace(/\s/g, "_") : "Q"))
     .replace(/\d?>&\d|\d?>\s*\/dev\/null/g, " ");
   if (/[<>`]|\$\(/.test(bare) || /\bsed\b[^;|&\n]*\s(-i|--in-place)/.test(bare)) return false;

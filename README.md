@@ -14,8 +14,8 @@ A [Magpie](#requirements) provider plugin that runs the official [Perplexity CLI
 
 - Each request starts `perplexity computer exec` with `--device cloud --incognito --on-interaction fail`, in an empty temporary folder that is removed afterwards.
 - Tool definitions and history are written into the prompt. The model asks for a tool with a `<tool_call>` text block, and the plugin turns that into standard `tool_calls`. Your client decides whether to run it. The plugin never runs model-written commands.
-- When a tool result comes back and the history is unchanged, the same cloud session continues with only the new messages. Otherwise a new session gets everything again.
-- Input over about 38,000 characters is split into text attachments, which the model reads in the cloud. An answer is refused unless every part was seen read to its end marker.
+- Later turns and tool results continue the same cloud session with only the new messages. Small edits to the system prompt, the tool definitions or earlier messages are sent along as changes. If the conversation can't be matched with confidence, or too much changed, a new session gets everything again. Sessions are remembered in memory for up to an hour, 64 at most, and forgotten when the plugin reloads.
+- Input over about 38,000 characters goes into one text attachment, because the CLI takes at most 30 per message. The model reads it in parallel byte ranges, each kept under the roughly 10,000 tokens one cloud command shows. An answer is refused unless the end marker of every range was seen.
 - The plugin doesn't read the CLI's sign-in files. The CLI handles its own sign-in.
 
 ### Requirements
@@ -68,7 +68,7 @@ CLI 2026.12.23, macOS on Apple silicon, December 2026. Input was random mixed Ch
 
 | Model | Limit in characters | What was tested |
 |---|---|---|
-| Claude Opus 5.6 | 700,000 | One run each at 400,000 and 700,000: all parts read, all codes right |
+| Claude Opus 5.6 | 700,000 | One run each at 400,000 and 700,000: all parts read, all codes right. Two runs at about 697,000 with the current ranged reading: all three planted codes right |
 | Claude Sonnet 5.6 | 400,000 | One run each at 90,000 and 400,000: same result |
 | All others | 400,000 | Not tested |
 
@@ -81,7 +81,7 @@ Tool calls: 10 of 10 varied single-turn requests gave the expected call (5 per m
 - Tool calling is a text protocol, not a native feature. A damaged call is corrected once and then reported as an error.
 - The cloud's own tools can't be switched off. The plugin allows only read-only commands on its attachments. It stops anything else once it sees the event, discards the output, retries once, then fails. A cloud action may already have happened by then.
 - **Your prompts, tool definitions, tool results and history go to Perplexity. Long content is uploaded as attachments.** Don't send secrets.
-- With tools, or with long input, the reply arrives whole, even when streaming.
+- With tools, the reply is held until it has been checked, even when streaming. Without tools, the plugin passes text on as the CLI prints it, but the CLI usually prints the whole answer at once.
 - Text only. Images are replaced by a visible note to the model.
 - Token counts in `usage` are estimates. The CLI reports none.
 
@@ -105,8 +105,8 @@ Tool calls: 10 of 10 varied single-turn requests gave the expected call (5 per m
 
 - 每次请求启动一次 `perplexity computer exec`，固定使用 `--device cloud --incognito --on-interaction fail`，在空的临时目录中运行，结束后删除该目录。
 - 工具定义和历史写进提示。模型用 `<tool_call>` 文本块请求工具，插件把它转成标准 `tool_calls`。是否执行由你的客户端决定，插件从不执行模型写的命令。
-- 工具结果回传且历史没有变化时，续接同一个云端会话，只发送新消息。否则新开会话，重新发送全部内容。
-- 超过约 38,000 字符的输入会拆成文本附件，由模型在云端读取。只要有一份没有确认读到末尾标记，就拒绝这次回答。
+- 后续轮次和工具结果会续接同一个云端会话，只发送新消息。系统提示、工具定义或此前的消息有小改动时，把改动一起发送。无法确定是哪个对话或改动过大时，新开会话重新发送全部内容。会话记录只在内存里，最多保留一小时、64 个，插件重载后清空。
+- 超过约 38,000 字符的输入会放进一个文本附件，因为 CLI 每条消息最多收 30 个附件。模型按字节范围并行分段读取，每段都控制在云端单次输出上限（约 1 万 token）以内。只要有一段没有看到末尾标记，就拒绝这次回答。
 - 插件不读取 CLI 的登录文件，登录由 CLI 自己处理。
 
 ### 环境要求
@@ -159,7 +159,7 @@ Tool calls: 10 of 10 varied single-turn requests gave the expected call (5 per m
 
 | 模型 | 字符上限 | 测试内容 |
 |---|---|---|
-| Claude Opus 5.6 | 700,000 | 400,000 和 700,000 各一次，附件全部读完，随机码全对 |
+| Claude Opus 5.6 | 700,000 | 400,000 和 700,000 各一次，附件全部读完，随机码全对；改为分段读取后，约 697,000 字符测过两次，埋入的三个码全对 |
 | Claude Sonnet 5.6 | 400,000 | 90,000 和 400,000 各一次，结果相同 |
 | 其他模型 | 400,000 | 未测试 |
 
@@ -172,7 +172,7 @@ Tool calls: 10 of 10 varied single-turn requests gave the expected call (5 per m
 - 工具调用靠文本协议转换，不是原生功能。损坏的调用会纠正一次，仍不行就报错。
 - 云端自带的工具无法完全关闭。插件只允许对附件做只读操作，看到其他动作就停止，丢弃结果，重试一次，再犯就报错。停止时，云端动作可能已经发生。
 - **你的提示、工具定义、工具结果和历史都会发送给 Perplexity，长内容会作为附件上传。** 请勿发送机密。
-- 带工具或输入较长时，即使用流式，回答也会一次性给出。
+- 带工具时，即使用流式，也要等回答校验完才给出。不带工具时，CLI 输出多少就转发多少，但 CLI 通常一次给出整段回答。
 - 只支持文本。图片会换成一句模型能看到的说明。
 - `usage` 中的 token 数是估算，CLI 不提供。
 
