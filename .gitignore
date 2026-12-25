@@ -1,0 +1,12 @@
+node_modules/
+*.tgz
+.DS_Store
+*.log
+*.ndjson
+*.jsonl
+.env*
+local.json
+models-cache.json
+.perplexity/
+credentials*.json
+auth*.json

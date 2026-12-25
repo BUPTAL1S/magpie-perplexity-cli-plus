@@ -1,0 +1,12 @@
+# Used only by this plugin (PERPLEXITY_CLI_CONFIG). The CLI's own config.toml is left alone.
+version = 1
+
+[defaults]
+device = "cloud"
+extended_context = true
+
+[transcripts]
+save = false
+
+[assets]
+save = "ask"
