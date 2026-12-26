@@ -41,18 +41,20 @@ A [Magpie](#requirements) provider plugin that runs the official [Perplexity CLI
    perplexity account status
    ```
 
-3. Add the plugin from a local copy of this folder and sign in to it in Magpie:
+3. Add the plugin in Magpie and sign in to it:
 
    ```sh
-   magpie plugin add /path/to/magpie-perplexity-cli
+   magpie plugin add github:ly6656/magpie-perplexity-cli
    magpie plugin login perplexity-cli
    ```
+
+   Or from a local copy: `magpie plugin add /path/to/magpie-perplexity-cli`. If your CLI login lives in a custom `PPLX_HOME`, set it as a plugin option: `magpie plugin options github:ly6656/magpie-perplexity-cli '{"pplxHome":"/path/to/profile"}'`.
 
 ### Settings
 
 | Plugin option | Environment variable | Default |
 |---|---|---|
-| `bin` | `MAGPIE_PERPLEXITY_CLI_BIN` | `perplexity` on `PATH`, then `$PERPLEXITY_BIN_DIR`, then `~/.local/bin` |
+| `bin` | | `~/.local/bin/perplexity` by default; set `bin` to override |
 | `pplxHome` | `PPLX_HOME` | the CLI's own default (`~/.perplexity`) |
 | `maxConcurrent` | | `2` |
 | `timeoutMs` | | `600000` |
@@ -149,7 +151,7 @@ Tool calls: 10 of 10 varied single-turn requests gave the expected call (5 per m
 
 | 插件选项 | 环境变量 | 默认值 |
 |---|---|---|
-| `bin` | `MAGPIE_PERPLEXITY_CLI_BIN` | 依次查找 `PATH` 中的 `perplexity`、`$PERPLEXITY_BIN_DIR`、`~/.local/bin` |
+| `bin` | | 默认 `~/.local/bin/perplexity`，可用 `bin` 覆盖 |
 | `pplxHome` | `PPLX_HOME` | CLI 自己的默认位置（`~/.perplexity`） |
 | `maxConcurrent` | | `2` |
 | `timeoutMs` | | `600000` |
