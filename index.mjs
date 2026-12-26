@@ -42,7 +42,7 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
     } catch { /* logging never breaks a run */ }
   } : undefined;
   const cli = createCli({
-    bin: own.bin, home: own.pplxHome ?? process.env.PPLX_HOME, // unset: the CLI's own default, ~/.perplexity
+    bin: own.bin ?? path.join(os.homedir(), ".local/bin/perplexity"), home: own.pplxHome ?? process.env.PPLX_HOME, // unset: the CLI's own default, ~/.perplexity
     configFile: path.join(HERE, "cli-config.toml"),
     maxConcurrent: own.maxConcurrent ?? 2, timeoutMs: own.timeoutMs ?? 600_000,
     ...(onRun ? { onRun } : {}),
