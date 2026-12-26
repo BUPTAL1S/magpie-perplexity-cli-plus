@@ -9,33 +9,43 @@ const ID = "perplexity-cli", NAME = "Perplexity CLI (unofficial)", BASE = "https
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 // Characters whose every part was seen read and whose planted codes came back right (README).
-export const TESTED = { pplx_asi_opus_5_6: 700_000 };
-export const DEFAULT_CHARS = 400_000;
-export const limitOf = (id) => TESTED[id] ?? DEFAULT_CHARS;
+export const TESTED = { pplx_asi_opus_5_6: 4_500_000, pplx_asi_sonnet_5_6: 3_000_000 };
+// Default advertised context is 1M tokens (2 chars/token); higher measured ceilings are opt-in via contextChars.
+export const DEFAULT_CHARS = 2_000_000;
+export const limitOf = (id) => DEFAULT_CHARS;
 
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
 
-function entry(m) {
+function entry(m, maxChars = limitOf(m.id)) {
   return {
     id: m.id, providerID: ID, name: m.name, description: `${m.description} (Perplexity CLI, cloud)`,
     api: { id: m.id, url: `${BASE}/v1`, npm: SDK }, status: "active", headers: {}, options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     // two characters a token, for clients' planning; the real check counts characters
-    limit: { context: limitOf(m.id) / 2, output: 32_000 },
-    reasoning: m.efforts.length > 0, attachment: false, tool_call: true, modalities: { input: ["text"], output: ["text"] },
+    limit: { context: Math.floor(maxChars / 2), output: 32_000 },
+    reasoning: m.efforts.length > 0, attachment: true, tool_call: true, modalities: { input: ["text", "image", "audio", "video", "file"], output: ["text"] },
     variants: Object.fromEntries(m.efforts.map((e) => [e, {}])),
-    capabilities: { temperature: false, reasoning: m.efforts.length > 0, attachment: false, toolcall: true, interleaved: false,
-      input: { text: true, image: false, audio: false, video: false, pdf: false }, output: { text: true, image: false, audio: false, video: false, pdf: false } },
+    capabilities: { temperature: false, reasoning: m.efforts.length > 0, attachment: true, toolcall: true, interleaved: false,
+      input: { text: true, image: true, audio: true, video: true, pdf: true }, output: { text: true, image: false, audio: false, video: false, pdf: false } },
   };
 }
 
 export default async function PerplexityCliPlugin(input = {}, options = {}) {
   const own = { ...input?.magpie?.options, ...options };
+  const maxCharsOf = (id) => own.contextChars ?? limitOf(id);
   const cacheFile = own.modelCache ?? path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "magpie-perplexity-cli", "models.json");
+  // runLog is off by default; setting it writes one JSON line a run, without message contents.
+  const onRun = own.runLog ? (r) => {
+    try {
+      if (fs.existsSync(own.runLog) && fs.statSync(own.runLog).size > 1_000_000) fs.renameSync(own.runLog, `${own.runLog}.old`);
+      fs.appendFileSync(own.runLog, `${JSON.stringify(r)}\n`, { mode: 0o600 });
+    } catch { /* logging never breaks a run */ }
+  } : undefined;
   const cli = createCli({
     bin: own.bin, home: own.pplxHome ?? process.env.PPLX_HOME, // unset: the CLI's own default, ~/.perplexity
     configFile: path.join(HERE, "cli-config.toml"),
     maxConcurrent: own.maxConcurrent ?? 2, timeoutMs: own.timeoutMs ?? 600_000,
+    ...(onRun ? { onRun } : {}),
   });
 
   let list, listAt = 0, asking;
@@ -55,7 +65,7 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
     }).finally(() => { asking = undefined; });
     return asking;
   }
-  const modelMap = async () => Object.fromEntries((await models()).map((m) => [m.id, entry(m)]));
+  const modelMap = async () => Object.fromEntries((await models()).map((m) => [m.id, entry(m, maxCharsOf(m.id))]));
 
   // stopOnCredits: once a session is seen to cost credits, send nothing more. The check comes after
   // the answer, so the first charge isn't prevented.
@@ -72,7 +82,8 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
   };
   const blocked = () => charged > 0 ? new CliError("The last session cost credits and stopOnCredits is on, so nothing more is sent until the plugin reloads. / 上一个会话扣了积分，且已开启 stopOnCredits，重载前不再发送。", "credits_spent", 402) : null;
 
-  const chat = createChat({ cli, models, limitOf, onSession, blocked });
+  const sessionStore = own.sessionStore ?? path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "magpie-perplexity-cli", "sessions.store");
+  const chat = createChat({ cli, models, limitOf: maxCharsOf, onSession, blocked, sessionStore });
   const signedIn = async () => {
     const s = await cli.json(["account", "status"]);
     if (!s.signed_in) throw cliError("sign_in_required");
