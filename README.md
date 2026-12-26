@@ -48,6 +48,10 @@ A [Magpie](#requirements) provider plugin that runs the official [Perplexity CLI
    magpie plugin login perplexity-cli
    ```
 
+   发布到 npm 后，也会出现在 Magpie 的插件搜索里，可直接点「安装」或用 `magpie plugin add magpie-perplexity-cli`。
+
+   Once published to npm, it also appears in Magpie's Plugins search and installs with `magpie plugin add magpie-perplexity-cli`.
+
    Or from a local copy: `magpie plugin add /path/to/magpie-perplexity-cli`. If your CLI login lives in a custom `PPLX_HOME`, set it as a plugin option: `magpie plugin options github:ly6656/magpie-perplexity-cli '{"pplxHome":"/path/to/profile"}'`.
 
 ### Settings
