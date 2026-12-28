@@ -868,7 +868,7 @@ async function leaveDuring(s, body) {
   await going;
 }
 
-test("a stopped or failed turn keeps its session taken", async (t) => {
+test("without a stable session identity a stopped or failed turn keeps its session taken", async (t) => {
   for (const step of [{ hang: true }, { error: "service_unavailable" }]) {
     const s = await setup(t, [{ answer: LONG }, step, { answer: "ok" }]);
     const next = { messages: [user("问题一"), bot(LONG), user("问题二")] };
@@ -877,6 +877,191 @@ test("a stopped or failed turn keeps its session taken", async (t) => {
     await s.ask(next);
     assert.equal(resumedFrom(last(s.log)), null);
     assert.equal(runsOf(s.dir).at(-1).miss, "already_taken");
+  }
+});
+
+const recoveryHeaders = { "x-magpie-session": "fixture-desktop" };
+const recoveryBody = (text = "replacement") => ({ messages: [user("context to keep"), bot(LONG), user(text)] });
+const recoveryCli = (dir, state = {}, delayStop = false) => {
+  // The real CLI reports the same thread ID on --resume. Make stop and
+  // cancellation verification separate operations, as they are on Windows.
+  const show = { id: "t0", status: "cancelled", incognito: true, model: "m1", effort: "medium", ...state };
+  fs.writeFileSync(path.join(dir, "fake.mjs"), FAKE
+    .replace('thread_id: "t" + n', 'thread_id: resumed ? args[args.indexOf("--resume") + 1] : "t" + n')
+    .replace('say({ credits: fs.existsSync(dir + "/paid") ? 2 : 0 });', `
+      if (args[2] === "stop" && ${delayStop}) await new Promise(r => setTimeout(r, 300));
+      say(args[2] === "show" ? ${JSON.stringify(show)} : {ok:true});`));
+};
+async function interruptTurn(s, headers = recoveryHeaders, early = false) {
+  recoveryCli(s.dir, {}, early);
+  assert.equal((await s.ask({ messages: [user("context to keep")] }, undefined, headers)).status, 200);
+  const c = new AbortController();
+  const waiting = s.ask({ ...recoveryBody("withdrawn"), stream: true }, c.signal, headers);
+  await waitForRun(s.log, 1);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  c.abort();
+  return { waiting };
+}
+
+test("recovery: a rapid replacement waits for stop, checks the exact thread and sends only the delta", async (t) => {
+  const s = await setup(t, [{ answer: LONG }, { hang: true }, { answer: R1 }]);
+  const { waiting } = await interruptTurn(s, recoveryHeaders, true);
+  const next = s.ask(recoveryBody(), undefined, recoveryHeaders);
+  assert.equal((await waiting).status, 499);
+  assert.equal((await next).status, 200);
+  const calls = s.log();
+  assert.deepEqual(calls.map(resumedFrom), [null, "t0", "t0"]);
+  assert.match(calls[2].input, /previous turn was interrupted/);
+  assert.match(calls[2].input, /replacement/);
+  assert.doesNotMatch(calls[2].input, /withdrawn|context to keep/);
+  assert.equal(runsOf(s.dir).at(-1).recovered, true);
+  assert.match(fs.readFileSync(path.join(s.dir, "session.log"), "utf8"), /computer session show t0 --json/);
+});
+
+test("recovery: both v0.8 used checkpoints and new interrupted checkpoints survive reload", async (t) => {
+  for (const legacy of [false, true]) {
+    const s = await setup(t, [{ answer: LONG }, { hang: true }, { answer: R1 }]);
+    await (await interruptTurn(s)).waiting;
+    await s.p.dispose();
+    const options = fakeOptions(s.dir);
+    const file = options.sessionStore;
+    const data = JSON.parse(inflateSync(fs.readFileSync(file)));
+    const saved = data.sessions.at(-1);
+    assert.ok(saved.used && saved.interrupted);
+    if (legacy) {
+      delete saved.interrupted;
+      fs.writeFileSync(file, deflateSync(JSON.stringify(data)));
+    }
+    const p = await plugin({}, options);
+    try {
+      const { fetch } = await p.auth.loader(s.auth);
+      const res = await fetch("https://x.invalid/v1/chat/completions", { method: "POST", headers: recoveryHeaders,
+        body: JSON.stringify({ model: "m1", ...recoveryBody() }) });
+      assert.equal(res.status, 200);
+      assert.equal(resumedFrom(s.log()[2]), "t0");
+      assert.ok(runsOf(s.dir).at(-1).recovered);
+    } finally { await p.dispose(); }
+  }
+});
+
+test("recovery: unconfirmed stop blocks sending, client can retry in the same chat after confirmation", async (t) => {
+  const s = await setup(t, [{ answer: LONG }, { hang: true }, { answer: R1 }]);
+  await (await interruptTurn(s)).waiting;
+  recoveryCli(s.dir, { status: "pending" });
+  const waiting = s.ask(recoveryBody(), undefined, recoveryHeaders);
+  const checked = () => fs.existsSync(path.join(s.dir, "session.log"))
+    && fs.readFileSync(path.join(s.dir, "session.log"), "utf8").includes("session show") ? [true] : [];
+  await waitForRun(checked);
+  const concurrent = await s.ask(recoveryBody(), undefined, recoveryHeaders);
+  assert.equal((await concurrent.json()).error.code, "recovery_in_progress");
+  const res = await waiting;
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error.code, "stop_unconfirmed");
+  assert.equal(s.log().length, 2);
+  recoveryCli(s.dir);
+  assert.equal((await s.ask(recoveryBody(), undefined, recoveryHeaders)).status, 200);
+  assert.equal(resumedFrom(s.log()[2]), "t0");
+});
+
+test("recovery: another agent, effort, or changed history cannot claim a cancelled thread", async (t) => {
+  const s = await setup(t, [{ answer: LONG }, { hang: true }, { answer: R1 }]);
+  await (await interruptTurn(s)).waiting;
+  const fresh = recoveryBody();
+  await s.ask(fresh, undefined, { ...recoveryHeaders, "x-magpie-subagent": "new" });
+  await s.ask({ ...fresh, reasoning_effort: "low" }, undefined, recoveryHeaders);
+  await s.ask({ messages: [user("different"), bot(LONG), user("replacement")] }, undefined, recoveryHeaders);
+  assert.deepEqual(s.log().map(resumedFrom), [null,"t0",null,null,null]);
+  const f = path.join(s.dir, "session.log");
+  if (fs.existsSync(f)) assert.doesNotMatch(fs.readFileSync(f, "utf8"), /session show/);
+});
+
+test("recovery: only a cancelled, matching private thread can pass the status check", async (t) => {
+  const s = await setup(t, []);
+  const cli = createCli(fakeOptions(s.dir));
+  try {
+    for (const change of [{ status: "completed" }, { status: "failed" }, { archived: true }, { incognito: false },
+      { model: "other" }, { effort: "low" }, {}]) {
+      recoveryCli(s.dir, change);
+      assert.equal(await cli.cancelled("t0", "m1", "medium"), !Object.keys(change).length);
+    }
+    recoveryCli(s.dir, { id: "other" });
+    await assert.rejects(cli.cancelled("t0", "m1", "medium"), { code: "stop_unconfirmed" });
+    assert.equal(await cli.cancelled("last", "m1", "medium"), false);
+    assert.doesNotMatch(fs.readFileSync(path.join(s.dir, "session.log"), "utf8"), /show last/);
+  } finally { await cli.dispose(); }
+});
+
+test("recovery: no automatic reuse after an ordinary failed turn or with recovery disabled", async (t) => {
+  for (const enabled of [true, false]) {
+    const s = await setup(t, [{answer: LONG}, enabled ? {error:"network_error"} : {hang:true}, {answer:R1}],
+      { recoverInterrupted: enabled });
+    if (enabled) {
+      recoveryCli(s.dir);
+      await s.ask({ messages: [user("context to keep")] }, undefined, recoveryHeaders);
+      await s.ask(recoveryBody(), undefined, recoveryHeaders);
+    } else await (await interruptTurn(s)).waiting;
+    await s.ask(recoveryBody(), undefined, recoveryHeaders);
+    assert.equal(resumedFrom(s.log()[2]), null);
+  }
+});
+
+test("idle timeout: stalled stream stops, releases its slot and can resume without replay", async (t) => {
+  const s = await setup(t, [{ answer: LONG }, { hang: true }, { answer: R1 }],
+    { maxConcurrent: 1, idleTimeoutMs: 600, progressMs: 100 });
+  recoveryCli(s.dir);
+  await s.ask({ messages: [user("context to keep")] }, undefined, recoveryHeaders);
+  const res = await s.ask({ ...recoveryBody("withdrawn"), stream: true }, undefined, recoveryHeaders);
+  const chunks = await events(res);
+  assert.ok(chunks.some((e) => e.choices?.[0].delta.reasoning_content?.includes("等待云端响应")));
+  assert.equal(chunks.at(-1).error.code, "idle_timeout");
+  assert.ok(!chunks.some((e) => e.choices?.[0].delta.content));
+  assert.equal(s.log().length, 2);
+  assert.equal((await s.ask(recoveryBody(), undefined, recoveryHeaders)).status, 200);
+  assert.equal(resumedFrom(s.log()[2]), "t0");
+  assert.equal(runsOf(s.dir)[1].firstVisibleMs, undefined);
+});
+
+test("idle timeout: empty heartbeats and repeated answer snapshots cannot extend a stalled turn", async (t) => {
+  const s = await setup(t, [{ hang: true }], { idleTimeoutMs: 650, timeoutMs: 2500 });
+  fs.writeFileSync(path.join(s.dir, "fake.mjs"), FAKE.replace('if (s.hang) setInterval(() => {}, 1000);',
+    `if (s.hang) setInterval(() => {
+       say({type:"ping"});
+       say({type:"item.updated",item:{kind:"answer_markdown",id:"a",markdown:"same"}});
+     }, 75);`));
+  const res = await s.ask({ tools: [SHELL] });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error.code, "idle_timeout");
+  assertStopped(s.dir);
+  assert.equal(s.log().length, 1);
+});
+
+test("idle timeout: changing output keeps a slow tool call alive; progress stays outside tool arguments", async (t) => {
+  const s = await setup(t, [{ answer: CALL }], { idleTimeoutMs: 700, progressMs: 140 });
+  fs.writeFileSync(path.join(s.dir, "fake.mjs"), FAKE.replace("for (const e of s.events ?? []) say(e);", `
+    for (let n=1;n<6;n++) {
+      await new Promise(r=>setTimeout(r,220));
+      say({type:"item.updated",item:{kind:"answer_markdown",id:"a",markdown:"<tool_call>".slice(0,n)}});
+    }`));
+  const chunks = await events(await s.ask({ stream: true, tools: [SHELL] }));
+  const deltas = chunks.map((e) => e.choices[0].delta);
+  assert.ok(deltas.some((d) => d.reasoning_content?.includes("校验回答")));
+  assert.ok(deltas.every((d) => !d.content));
+  assert.equal(deltas.flatMap((d) => d.tool_calls ?? []).length, 1);
+  assert.equal(chunks.at(-1).choices[0].finish_reason, "tool_calls");
+});
+
+test("waiting feedback: no status in JSON, disabled streams, or after visible text", async (t) => {
+  for (const mode of ["json", "disabled", "visible"]) {
+    const s = await setup(t, [{ answer: mode === "json" ? '{"ok":true}' : "done", grow: mode === "visible" ? ["do"] : [], hold: true }],
+      { progressMs: mode === "disabled" ? 0 : 100, idleTimeoutMs: 0 });
+    const pending = s.ask({ stream: true, ...(mode === "json" ? {response_format:{type:"json_object"}} : {}) });
+    await waitForRun(s.log);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    fs.writeFileSync(path.join(s.dir, "continue"), "");
+    const deltas = (await events(await pending)).map((e) => e.choices[0].delta);
+    const start = mode === "visible" ? deltas.findIndex((d) => d.content) : 0;
+    assert.ok(start >= 0 && !deltas.slice(start).some((d) => d.reasoning_content));
+    assert.equal(deltas.map((d)=>d.content).join(""), mode === "json" ? '{"ok":true}' : "done");
   }
 });
 

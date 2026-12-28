@@ -290,7 +290,7 @@ export function createSessions({ storeFile } = {}) {
       return snapshot(body, undefined, tools, latest?.msgs, stats);
     },
     // \u2192 { session, fresh, changes, changed } | { miss, diff }. A session is handed out once: a regenerated reply starts afresh.
-    take(key, body, scope = "", now = snapshot(body)) {
+    take(key, body, scope = "", now = snapshot(body), allowRecovery = false) {
       const talk = body.messages.filter((m) => !isSystem(m));
       const cut = talk.findLastIndex((m) => m.role === "assistant") + 1;
       if (!cut) return { miss: "first_turn" };
@@ -300,6 +300,12 @@ export function createSessions({ storeFile } = {}) {
       const scoped = held.filter((s) => (s.scope ?? "") === scope);
       const same = scoped.filter((s) => s.key === key);
       if (!same.length) return { miss: "other_model_or_effort" };
+      // v0.8 saved `used` but no outcome. Only the newest checkpoint of an
+      // identified conversation can be considered, and only after matching
+      // the history below. The caller must verify cancellation with the CLI.
+      const latest = scoped.at(-1);
+      const candidate = allowRecovery && scope && latest.key === key && latest.used === true
+        && latest.interrupted !== false ? latest : null;
       // A session may also end earlier: another model answered in between, or that session is gone, and those messages are new to it.
       // Those of other models can't be used, but may show that a match belongs to another chat.
       const long = scoped.flatMap((s) => [s, withoutPassing(s)].filter((was) => was && was.msgs.length <= cut).map((was) => ({ s, was })));
@@ -318,7 +324,7 @@ export function createSessions({ storeFile } = {}) {
         const cost = new Set(changed.map((c) => c.i)).size + (s.system === now.system ? 0 : 1) + (was === s ? 0 : 1);
         fits.push({ s, end, cost });
         if (s.key !== key) continue;
-        if (s.used) used ||= end === cut;
+        if (s.used && s !== candidate) used ||= end === cut;
         else found.push({ s, was, changed, end, cost });
       }
       if (!found.length) return used ? { miss: "already_taken" } : near ? { miss: "history_differs", diff: { ...near, cut, lengths: lengths.held } } : { miss: "no_session_this_length", diff: lengths };
@@ -353,14 +359,22 @@ export function createSessions({ storeFile } = {}) {
         if (!rawCalls.has(before) && rawCalls.has(current)) rawCalls.set(before, rawCalls.get(current));
         now.msgs[i] = before;
       }
+      const recovering = s === candidate;
       s.used = true;
+      s.interrupted = false; // a second request cannot claim this while verification is pending
       persist(); // a handed-out session stays taken even across a reload
       // counts only, for the log
       const how = { ...(end < cut ? { behind: cut - end } : {}), ...(was === s ? {} : { withdrawn: was.withdrawn.length }) };
-      return { session: s, fresh: talk.slice(end), changes, changed: changed.length ? changed.slice(0, 8) : undefined, how: Object.keys(how).length ? how : undefined };
+      return { session: s, recovering, fresh: talk.slice(end), changes, changed: changed.length ? changed.slice(0, 8) : undefined, how: Object.keys(how).length ? how : undefined };
     },
     // The turn it was handed out for was never sent, so the session is as it was.
-    giveBack(s) { s.used = false; persist(); },
+    giveBack(s, recovering = false) { s.used = recovering; s.interrupted = recovering; persist(); },
+    interrupted(s) {
+      // Keep `used` set, even across a downgrade. This is a candidate for
+      // verification, never a promise that the cloud has already stopped.
+      s.interrupted = true;
+      persist();
+    },
     // `tools`: the definitions the session was really given. `cut`: what of the reply the client never got, as counts.
     put(key, body, reply, threadId, names, { now = snapshot(body), tools = now.tools, cut, scope } = {}) {
       const msgs = reply ? [...now.msgs, canon(reply)] : now.msgs;

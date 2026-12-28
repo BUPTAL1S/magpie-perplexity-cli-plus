@@ -149,7 +149,8 @@ function onProcessExit() { for (const cleanup of exits) cleanup(); }
 
 export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs = 120_000, maxQueued = 64,
   sharedQueue, limits = requestLimits(), checkIdentity,
-  stopOnCredits = false, chargeCheckMs = 5000, timeoutMs = 600_000, lingerMs = 60_000, configFile, onRun = () => {} }) {
+  stopOnCredits = false, chargeCheckMs = 5000, timeoutMs = 600_000, idleTimeoutMs = 180_000,
+  lingerMs = 60_000, configFile, onRun = () => {} }) {
   const children = new Set(), dirs = new Set();
   const shutdown = new AbortController();
   const queue = sharedQueue ?? createQueue({ limit: stopOnCredits ? 1 : maxConcurrent, maxQueued, queueMs });
@@ -305,15 +306,40 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
     }
   }
 
+  // A successful `stop` RPC only means the request was accepted. Check the
+  // *exact* thread again when the client next sends, including after a reload.
+  async function cancelled(thread, model, effort, signal) {
+    if (!validThread(thread)) return false;
+    if (checkIdentity) await checkIdentity(signal);
+    const deadline = performance.now() + 12_000;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining < 1000) break;
+      const state = await json(["computer", "session", "show", thread], remaining, false, signal);
+      if (state?.id !== thread) break;
+      if (["completed", "failed"].includes(state.status)) return false;
+      if (["cancelled", "canceled"].includes(state.status)) {
+        return state.incognito === true && !state.archived && state.model === model
+          && (!effort || state.effort === effort);
+      }
+      // A fast follow-up can arrive before the accepted stop has propagated.
+      if (attempt || !["pending", "running", "stopping"].includes(state.status)) break;
+      try { await delay(1200, undefined, { signal: signal ? AbortSignal.any([shutdown.signal, signal]) : shutdown.signal }); }
+      catch { throw closed ? closing() : disconnected(); }
+    }
+    throw new CliError("上一轮尚未确认停止。请稍后在当前对话继续，本次未发送。", "stop_unconfirmed", 400);
+  }
+
   // → { answer, threadId, unread }. onText gets the answer as it grows.
-  async function run({ text, files = [], model, effort, resume, names = files.map((f) => f.name), signal, scope, beforeSend, onText, onProgress, log = {}, report = onRun }) {
+  async function run({ text, files = [], model, effort, resume, names = files.map((f) => f.name), signal, scope, beforeSend, onText, onProgress, onStatus, log = {}, report = onRun }) {
     const refused = blocked();
     if (refused) throw refused;
     const queued = Date.now();
+    onStatus?.("queue");
     await queue.acquire(scope, signal, limits);
     const began = Date.now();
     let outcome = "error", detail, firstMs, accountCheckMs, stoppedBy;
-    let dir, child, threadId, timer, onAbort, linger, cut = false, finish;
+    let dir, child, threadId, timer, idle, onAbort, linger, cut = false, finish;
     let ended, failure;
     try {
       if (closed) throw closing();
@@ -323,6 +349,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
       // A terminal can sign a profile into a different account while queued.
       // Check at admission, including on corrections, before writing any files.
       if (checkIdentity) {
+        onStatus?.("account");
         try { await checkIdentity(signal); }
         finally { accountCheckMs = Date.now() - began; }
       }
@@ -348,16 +375,33 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
         args.push("--attach", p);
       }
       child = start([...args, "-"], cwd);
-      const halt = (e) => { if (failure) return; failure = e; void stop(child); };
+      const halt = (e) => {
+        if (failure) return;
+        failure = e;
+        clearTimeout(idle);
+        onStatus?.("halting");
+        void stop(child);
+      };
+      const progress = (stage) => {
+        if (failure || ended) return;
+        onStatus?.(stage);
+        if (!idleTimeoutMs) return;
+        if (idle) idle.refresh();
+        else idle = setTimeout(() => halt(new CliError(
+          `Perplexity 连续 ${Math.ceil(idleTimeoutMs / 1000)} 秒没有返回新进展。本轮已中断，未自动重发。`,
+          "idle_timeout", 400)), idleTimeoutMs);
+      };
       child.finished = new Promise((resolve) => { finish = resolve; });
       child.cancel = () => halt(closing());
       onAbort = () => halt(disconnected());
       signal?.addEventListener("abort", onAbort, { once: true });
       if (signal?.aborted) onAbort();
+      progress(resume ? "resuming" : "starting");
       timer = setTimeout(() => halt(new CliError(`Perplexity 超过 ${Math.round(timeoutMs / 1000)} 秒没有完成，已停止。`, "timeout", 504)), timeoutMs + 5000);
       child.stdin.end(text);
       const answers = new Map(), assets = [];
       let failCode, started = false, reads = 0, searched = false, assetBytes = 0;
+      const seenSteps = new Set();
       // The turn is over but the CLI stays: give saved files time to arrive, then go on without it.
       const wait = () => { clearTimeout(linger); linger = setTimeout(() => { cut = true; child.kill("SIGKILL"); }, lingerMs); };
       child.lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -366,7 +410,11 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
         let e;
         try { e = JSON.parse(line); } catch { continue; }
         if (!e || typeof e !== "object") continue;
-        if (e.type === "session.started") { started = true; threadId = e.thread_id; }
+        if (e.type === "session.started" && !started) {
+          started = true;
+          threadId = e.thread_id;
+          progress("cloud");
+        }
         if (failure) {
           if (["turn.cancelled", "turn.completed", "turn.failed"].includes(e.type)) ended = e.type;
           continue;
@@ -382,6 +430,15 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
           continue;
         }
         const item = e.item;
+        // Transport heartbeats, repeated snapshots and empty output are not
+        // progress. A long read or a growing buffered response really is.
+        if (item?.kind === "step" && ["item.started", "item.updated", "item.completed"].includes(e.type)) {
+          const token = JSON.stringify([e.type, item.id, item.tool_name, item.status, item.title]);
+          if (!seenSteps.has(token)) {
+            seenSteps.add(token);
+            progress(item.tool_name === "read" ? "reading" : "working");
+          }
+        }
         if (onProgress && item?.kind === "step" && item.tool_name === "read" && e.type === "item.started") {
           onProgress();
           onProgress = undefined;
@@ -392,6 +449,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
         }
         if (item?.kind === "answer_markdown") {
           const markdown = String(item.markdown ?? "");
+          if (markdown && markdown !== answers.get(item.id)) progress("answer");
           answers.set(item.id, markdown);
           firstMs ??= Date.now() - began;
           // A buffered stream can acknowledge real progress without exposing a
@@ -409,7 +467,11 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
           failCode ??= e.error?.code ?? e.code ?? (e.status === "exhausted" ? "credits_exhausted" : "turn_failed");
           limits.observe(failCode, e);
         }
-        if (ended) wait();
+        if (ended && !linger) {
+          clearTimeout(idle);
+          onStatus?.("finishing");
+          wait();
+        }
         if (e.type === "error") {
           const reason = e.code ?? e.error?.code;
           limits.observe(reason, e);
@@ -439,6 +501,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
       if (failure) throw failure;
       if (failed) throw missing();
       if (code === 124) throw new CliError("Perplexity 运行超时。", "timeout", 504);
+      if (ended === "cancelled") throw new CliError("云端已取消本轮，可在原会话继续。", "turn_cancelled", 400);
       if (failCode || (code !== 0 && !cut) || ended !== "completed") throw limits.blocked() ?? cliError(failCode ?? "turn_incomplete", detail);
       outcome = "ok";
       // The caller separates executable arguments and structured JSON before
@@ -447,9 +510,11 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
     } catch (e) {
       outcome = e.code ?? "error";
       e.sent = Boolean(child?.pid); // the cloud may have seen this turn, unless the CLI never started
+      if (resume && threadId === resume && ["client_closed", "idle_timeout", "timeout", "turn_cancelled"].includes(outcome)
+        && (!ended || ended === "turn.cancelled" || ended === "cancelled")) e.interrupted = true;
       throw e;
     } finally {
-      clearTimeout(timer); clearTimeout(linger);
+      clearTimeout(timer); clearTimeout(linger); clearTimeout(idle);
       signal?.removeEventListener("abort", onAbort);
       // Never infer "last" from a shared folder. Wait for the stop request before any retry.
       let remoteStop;
@@ -463,6 +528,11 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
       if (!ended && failure?.code === "cloud_tool_used" && remoteStop !== "requested") {
         failure.code = "stop_unconfirmed";
         failure.message = "云端使用了未允许的工具，无法确认停止请求是否成功。请先核实会话状态，已取消自动纠错。";
+      }
+      if (failure?.code === "idle_timeout") {
+        failure.message += ended === "turn.cancelled" ? "可在原会话继续。"
+          : remoteStop === "requested" ? "已请求云端停止。可在原会话继续，续接前会核对状态。"
+          : "未确认云端已停止，请先核实会话状态。";
       }
       if (stopOnCredits && !closed && child?.pid && (outcome === "ok" || !limits.blocked())) void checkCredits(threadId).finally(() => queue.release(limits));
       else queue.release(limits);
@@ -496,7 +566,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
   if (!exits.size) process.once("exit", onProcessExit);
   exits.add(onExit);
   return {
-    json, login, run, blocked, signedIn: limits.signedIn,
+    json, login, run, cancelled, blocked, signedIn: limits.signedIn,
     get running() { return children.size; },
     async dispose() {
       closed = true;

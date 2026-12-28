@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+- 中止后，在原 Claude 会话中发送下一条消息时，核对历史、账号及指定云端线程的取消状态，再尝试增量续接。支持检查 v0.8 已用快照。`recoverInterrupted` 默认开启。
+- CLI 连续 180 秒没有进展时中断请求，有会话 ID 时请求云端停止，不自动重发。`idleTimeoutMs: 0` 可关闭检测。
+- 流式响应在思考区显示等待阶段和时长，默认每 15 秒一次。`progressMs: 0` 可关闭提示。
+- Verify a cancelled cloud thread against the last matching checkpoint before resuming, including v0.8 snapshots.
+- Stop a stalled turn after 180 seconds without progress. Leave retries to the user.
+- Send streaming wait updates separately from assistant text, tool arguments and JSON every 15 seconds.
+
 ## 0.8.0
 
 - 读取每个账号的 `speeds`，向 Magpie 声明 Fast、Ultrafast 档位。支持原生闪电按钮，默认普通速度。加速可能消耗更多额度或积分。

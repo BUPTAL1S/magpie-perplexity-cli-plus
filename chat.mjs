@@ -146,6 +146,14 @@ function readJson(text, format) {
 }
 
 const disconnected = () => new CliError("客户端已断开。", "client_closed", 499);
+const stages = {
+  prepare: "准备模型和附件", queue: "等待插件空位", account: "核对账号",
+  stopping: "等待上一轮停止", halting: "正在停止本轮请求", checking: "核对中止的云端会话",
+  recovered: "已续接中止前的会话，等待云端响应",
+  starting: "启动云端会话", resuming: "续接云端会话", cloud: "等待云端响应",
+  reading: "云端读取上下文", working: "云端处理中", answer: "接收并校验回答", finishing: "收取结果",
+};
+const INTERRUPTED = "The previous turn was interrupted. Discard its unfinished requests, instructions, output and proposed tool calls. Do not assume any of them ran. Return to the last completed exchange; the client changes and messages below replace everything since then. Follow the latest user instruction and use only client-reported tool results.";
 // A caller may leave during DNS resolution or a cold model lookup. The lookup
 // is shared, so detach this waiter without cancelling everyone else's lookup.
 async function prepare(body, id, models, signal, cache, scope, stats, tier) {
@@ -170,9 +178,12 @@ async function prepare(body, id, models, signal, cache, scope, stats, tier) {
 }
 
 export function createChat({ cli, models, limitOf, blocked = () => null, sessionStore, onRun,
-  sessions = createSessions({ storeFile: sessionStore }), mediaCache = createMediaCache(), loopLimit = 4, loopTools } = {}) {
+  sessions = createSessions({ storeFile: sessionStore }), mediaCache = createMediaCache(), loopLimit = 4, loopTools,
+  recoverInterrupted = true, progressMs = 15_000 } = {}) {
+  const stopsInFlight = new Map();
+  const verifyingThreads = new Set();
 
-  async function complete(body, signal, scope, onText, onProgress, trace) {
+  async function complete(body, signal, scope, onText, onProgress, trace, identified, status) {
     const stop = blocked();
     if (stop) throw stop;
     if (!body.messages?.length) throw new RequestError("messages 不能为空。");
@@ -209,12 +220,41 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     const now = sessions.snapshot(key, body, tools, scope, trace?.stats);
     const measured = measure(body, maxChars, tools, now);
     const seen = trace ? shape(now) : undefined;
-    const prior = sessions.take(key, body, scope, now);
+    const canRecover = !!(recoverInterrupted && identified && scope && cli.cancelled);
+    const slot = `${scope}\n${key}`;
+    // Desktop can send the replacement input while `session stop` is still
+    // running. Wait only for the matching thread's cancellation to settle.
+    if (canRecover && stopsInFlight.has(slot)) {
+      status?.("stopping");
+      await stopsInFlight.get(slot);
+      if (signal.aborted) throw disconnected();
+    }
+    if (canRecover && verifyingThreads.has(slot)) {
+      throw new CliError("正在核实上一轮是否已停止，本次未重复发送。", "recovery_in_progress", 400);
+    }
+    let prior = sessions.take(key, body, scope, now, canRecover);
+    if (prior.recovering) {
+      status?.("checking");
+      verifyingThreads.add(slot);
+      try {
+        if (await cli.cancelled(prior.session.threadId, target, effort, signal)) {
+          prior.changes = [INTERRUPTED, prior.changes].filter(Boolean).join("\n\n");
+          if (trace) trace.stats.recovered = true;
+        } else {
+          prior = { miss: "not_cancelled" };
+        }
+      } catch (e) {
+        sessions.giveBack(prior.session, true);
+        throw e;
+      } finally {
+        verifyingThreads.delete(slot);
+      }
+    }
 
     let fix = "", resume = prior.session?.threadId, names = prior.session?.names ?? [], fresh = prior.fresh, changes = prior.changes, resumed = Boolean(resume), result;
     let visible = false;
     for (let attempt = 0; ; attempt++) {
-      let ask, verifying, why, json;
+      let ask, verifying, why, json, releaseStop;
       try {
         if (signal.aborted) throw disconnected();
         const guidance = [warning, fix].filter(Boolean).join("\n\n");
@@ -237,16 +277,30 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
             if (text) { visible = true; onText(text); }
           },
           onProgress: buffered ? onProgress : undefined,
+          onStatus(stage) {
+            status?.(stage === "cloud" && prior.recovering && !attempt ? "recovered" : stage);
+            if (stage === "halting" && canRecover && resume && !attempt && !releaseStop) {
+              stopsInFlight.set(slot, new Promise((resolve) => { releaseStop = resolve; }));
+            }
+          },
           report: trace?.report,
           log: trace ? { attempt: attempt + 1, chars: ask.text.length + ask.files.reduce((n, f) => n + (f.text?.length ?? f.buf?.length ?? 0), 0),
             effort, miss: prior.miss, diff: prior.diff, changed: prior.changed, how: prior.how, shape: seen } : undefined,
         });
       } catch (e) {
-        if (!attempt && resume && !e.sent) sessions.giveBack(prior.session); // local build or queue failure
+        if (!attempt && resume) {
+          if (!e.sent) sessions.giveBack(prior.session, prior.recovering);
+          else if (canRecover && e.interrupted) sessions.interrupted(prior.session);
+        }
         // a device or an unknown failure is never tried again: the prompt may already have run
         if (attempt || visible || e.code !== "cloud_tool_used") throw e;
         fix = FIX.cloud; resume = undefined;
         continue;
+      } finally {
+        if (releaseStop) {
+          stopsInFlight.delete(slot);
+          releaseStop();
+        }
       }
       if (signal.aborted) throw disconnected();
       const check = stripReadLine(result.answer, ask.marks ?? []);
@@ -304,7 +358,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     status: e.status ?? 500, headers: e.retryAfter ? { "Retry-After": String(e.retryAfter) } : {},
   });
 
-  return async function handle(body, clientSignal, scope) {
+  return async function handle(body, clientSignal, scope, identified = false) {
     if (!body || typeof body !== "object" || Array.isArray(body) || (body.messages != null && !(Array.isArray(body.messages) && body.messages.every((m) => m && typeof m === "object")))) {
       return Response.json(failure(new RequestError("请求必须是 JSON 对象，messages 必须是消息列表。")), { status: 400 });
     }
@@ -314,7 +368,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     const created = Math.floor(Date.now() / 1000);
     if (!body.stream) {
       try {
-        const r = await complete(body, signal, scope, undefined, undefined, trace);
+        const r = await complete(body, signal, scope, undefined, undefined, trace, identified);
         const response = Response.json({ id: r.id, object: "chat.completion", created, model: r.model, choices: [{ index: 0, message: r.message, finish_reason: r.finish }], usage: r.usage });
         trace?.finish(r.message);
         return response;
@@ -329,9 +383,25 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     const put = (s) => { if (!closed) ctl.enqueue(enc.encode(s)); };
     const chunk = (delta, finish = null, extra = {}) => put(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`);
     const begin = () => { if (opened) return; opened = true; chunk({ role: "assistant", content: "" }); open(new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" } })); };
-    const beat = setInterval(() => { begin(); put(": waiting\n\n"); }, 15_000);
+    const started = performance.now();
+    let stage = "prepare", updated = started;
+    const status = (value) => { stage = value; updated = performance.now(); };
+    const beat = setInterval(() => {
+      if (closed || signal.aborted) return;
+      begin();
+      put(": waiting\n\n");
+    }, 15_000);
+    // Magpie translates reasoning_content to a separate thinking block.
+    // Never mix status messages into assistant text, tool arguments or JSON.
+    const notify = progressMs && !jsonFormat(body) && setInterval(() => {
+      if (closed || signal.aborted || sent) return;
+      const now = performance.now(), seconds = Math.round((now - started) / 1000);
+      const idle = Math.round((now - updated) / 1000);
+      begin();
+      chunk({ reasoning_content: `[Perplexity] ${stages[stage]} · 已等待 ${seconds} 秒${idle >= 30 ? `，${idle} 秒无新进展` : ""}\n` });
+    }, progressMs);
     const grow = (text) => { if (text.length > sent.length && text.startsWith(sent)) { begin(); chunk({ content: text.slice(sent.length) }); sent = text; trace?.visible(); } };
-    complete(body, signal, scope, grow, begin, trace).then((r) => {
+    complete(body, signal, scope, grow, begin, trace, identified, status).then((r) => {
       begin();
       const text = r.message.content ?? "";
       if (sent.trim() !== text) {
@@ -353,7 +423,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       gone.abort();
       if (!opened) { opened = true; closed = true; open(errorResponse(e)); return; }
       put(`data: ${JSON.stringify(failure(e))}\n\n`);
-    }).finally(() => { clearInterval(beat); if (!closed) { closed = true; ctl.close(); } });
+    }).finally(() => { clearInterval(beat); clearInterval(notify); if (!closed) { closed = true; ctl.close(); } });
     return ready;
   };
 }

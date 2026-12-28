@@ -2,7 +2,7 @@
 
 在 **Claude Code** 或 **Claude Desktop 的 Code 标签页**里，通过 [Magpie](https://usemagpie.ai/docs/zh/start) 使用你的 [Perplexity CLI](https://github.com/perplexityai/perplexity) 账号可用的模型。支持 Windows 11 原生运行、客户端工具调用、多账号轮换，以及按模型选择 Fast / Ultrafast。
 
-[安装](#安装) · [接入 Claude](#接入-claude) · [Fast 与 Ultrafast](#fast-与-ultrafast) · [多账号与轮换](#多账号与轮换) · [积分与隐私](#积分与隐私) · [设置](#设置) · [常见问题](#常见问题) · [开发与测试](#开发与测试) · [English](#english) · [更新记录](CHANGELOG.md)
+[安装](#安装) · [接入 Claude](#接入-claude) · [中止后继续](#中止后继续) · [Fast 与 Ultrafast](#fast-与-ultrafast) · [多账号与轮换](#多账号与轮换) · [积分与隐私](#积分与隐私) · [设置](#设置) · [常见问题](#常见问题) · [开发与测试](#开发与测试) · [English](#english) · [更新记录](CHANGELOG.md)
 
 > [!IMPORTANT]
 > 这是基于 [ly6656/magpie-perplexity-cli](https://github.com/ly6656/magpie-perplexity-cli) 的非官方 MIT 分支，与 Perplexity 无隶属关系，未获其认可或支持。两个版本都注册 `perplexity-cli`，**请只启用一个**。
@@ -69,6 +69,15 @@ magpie claude perplexity-cli/pplx_asi_gpt_6_2_sol
 在 **Magpie → Agent → Claude Desktop** 选择 **magpie**，完全退出并重新打开 Desktop，在 **Code** 标签页选择模型。以后在 Magpie 中新增或更改可用模型，也要重启 Desktop 才会重新读取列表。
 
 网关模式使用独立配置，原有对话可能暂时不可见。切回原登录方式并重启即可恢复。详见 [Magpie 的 Claude Desktop 指南](https://usemagpie.ai/docs/zh/claude-desktop)。
+
+## 中止后继续
+
+点中止后可以留在当前 Claude 对话里，保持账号、模型、速度和推理强度不变，发送下一条指令。例如：「继续上次的任务，先检查已经完成的修改，避免重复执行。」中止不会撤销客户端已经执行的工具操作。
+
+- **恢复上一次完成的进度。** 如果有明确的 Magpie 会话标识和匹配的历史快照，插件会等待上一轮停止请求完成，核实账号，再用 `computer session show` 检查对应的云端会话。确认取消且模型和推理强度匹配后，续接原线程，并说明未完成的请求已作废，以客户端当前提供的消息和工具结果为准。v0.8 遗留的已用快照也会经过这项检查。
+- **区分 Claude 对话和云端线程。** 首轮就中止、快照超过一小时、切换账号或历史不再匹配时，下一条指令可能在同一 Claude 对话内重新建立云端线程并上传历史。云端仍在运行或未能确认停止时，请先核实状态，避免连续重发。
+- **等待时查看进度。** 默认每 15 秒在流式响应的思考区发送 `[Perplexity]` 状态，包括排队、核对账号、续接、等待云端、读取上下文和校验回答。部分客户端会折叠或隐藏思考区。提示不会拼进回答正文、工具参数或结构化 JSON。非流式请求没有实时提示。
+- **长时间无进展。** CLI 启动后，连续 180 秒没有新的会话启动事件、处理步骤或回答变化，插件就中断本地请求，有会话 ID 时向云端请求停止，返回 `idle_timeout`。保活信号和重复输出不会重置计时。高推理强度下也可能长时间没有可见事件，必要时调大 `idleTimeoutMs`。插件不会因超时自行重发提示词。
 
 ## Fast 与 Ultrafast
 
@@ -190,6 +199,9 @@ $env:MPC_PLUGIN = $PWD.Path
 - `routeByUsage`：默认 `true`，允许 Magpie 按套餐已用百分比路由。`stopOnCredits` 默认 `false`，开启后的行为见[积分与隐私](#积分与隐私)。
 - `maxConcurrent`：默认 `2`，所有账号共享的对话并发上限。`maxQueued` 默认 `64`，设为 `0` 时忙碌就立即拒绝。Magpie 还可能有自己的排队限制。
 - `queueMs`：默认 `120000`，等待插件空位的最长时间。`timeoutMs` 默认 `600000`，单次 CLI 对话的超时时间。两者单位均为毫秒。
+- `recoverInterrupted`：默认 `true`。设为 `false` 可关闭已中止线程的恢复检查，不影响正常续接。
+- `idleTimeoutMs`：默认 `180000` 毫秒，CLI 连续无进展的时限。`0` 关闭此检测，仍受 `timeoutMs` 限制。
+- `progressMs`：默认 `15000` 毫秒，流式等待提示的间隔。`0` 关闭提示，保留连接心跳。
 - `loopTools`：默认 `["Read","Glob","Grep"]`，工具名区分大小写。`loopLimit` 默认 `4`，可设为 `3`–`100`；`0` 同时关闭提醒和暂停。
 - `contextChars`：默认 `2000000` 字符，按每 2 个字符约 1 token 向 Magpie 报告。它限制插件接受的输入量，模型自身的窗口和实际可读长度另有限制。
 - `mediaCacheMB`：默认 `32` MiB，范围 `0`–`256`。`0` 关闭内存附件缓存。
@@ -222,11 +234,11 @@ Windows 默认依次查找 `%LOCALAPPDATA%\perplexity\cli\current`、`%USERPROFI
 
 ### 取消、超时或收到 `stop_unconfirmed` 后能立即重试吗？
 
-先核实云端会话状态。Windows 上插件只终止自己启动的 CLI 进程，有会话 ID 时会请求云端停止。断网、尚未收到 ID 或宿主被强制关闭时，云端可能继续运行，立即重试可能重复计费。
+可以[在当前会话继续](#中止后继续)。`recovery_in_progress` 表示已有请求在核对状态，等它完成即可。`stop_unconfirmed` 表示停止尚未确认，请先核实云端会话状态。Windows 上插件只终止自己启动的 CLI 进程，有会话 ID 时会请求云端停止。断网、尚未收到 ID 或宿主被强制关闭时，云端可能继续运行，立即重试可能重复计费。
 
 ### 如何升级或回退？
 
-等任务结束，保留已导入的文件夹路径，更新文件后在插件页关闭再开启，刷新模型。v0.8 可读取 v0.3–v0.7 的会话缓存。v0.6 之前的版本无法读取较长会话的共享前缀格式；来回切换版本时可分别指定 `sessionStore`。**回退到 v0.7 之前，请先在 Magpie 移除额外账号**，旧版只使用默认 CLI 登录。
+等任务结束，保留已导入的文件夹路径，更新文件后在插件页关闭再开启，刷新模型。v0.9 可读取 v0.3–v0.8 的会话缓存。v0.6 之前的版本无法读取较长会话的共享前缀格式；来回切换版本时可分别指定 `sessionStore`。**回退到 v0.7 之前，请先在 Magpie 移除额外账号**，旧版只使用默认 CLI 登录。
 
 ## 工作原理与限制
 
@@ -279,7 +291,7 @@ Claude Code / Claude Desktop
 
 - 插件在等待中的会话和子代理之间轮流分配空位，同一队列按进入顺序处理。积分保护和限流冷却按邮箱隔离，仅对当前插件实例生效。
 - 临时连接故障时，登录状态、模型目录、用量查询和媒体下载可在原超时范围内重试一次。限流或认证失败不会触发重试。网络异常时插件不会自动重发模型对话。
-- `runLog` 每行记录一个 JSON 对象。`model`、`serviceTier`、`effort` 和 `resumed` 分别表示目标模型、速度、推理强度和是否续接。`prepareMs`、`queueMs`、`accountCheckMs` 分别记录准备、等待空位和核对账号的耗时；`firstMs` 记录 CLI 首次回答事件的耗时。
+- `runLog` 每行记录一个 JSON 对象。`model`、`serviceTier`、`effort` 和 `resumed` 分别表示目标模型、速度、推理强度和是否续接。`recovered: true` 表示已通过中止恢复核验。`prepareMs`、`queueMs`、`accountCheckMs` 分别记录准备、等待空位和核对账号的耗时；`firstMs` 记录 CLI 首次回答事件的耗时。
 - `firstVisibleMs`、`toolReadyMs`、`totalMs` 从插件收到对话请求算起，分别记录首次可见正文、工具参数校验完成并交付、请求结束的时间，包含纠错。空进度事件不计入可见正文，耗时不含客户端渲染和工具执行。
 - `historyHits`、`mediaHits`、`mediaRetries`、`repeats`、`toolCount` 记录历史复用、附件命中、下载重试、连续相同轮数和工具数。`delivery` 记录最终结果或 `retry`，本地拒绝记为 `attempt: 0`。
 
@@ -299,7 +311,7 @@ npm.cmd pack --dry-run
 
 `bench-tools.mjs [插件目录] [轮数]` 默认模拟 500 轮 `Read` 调用，中途重载 4 次，检查会话续接、参数、调用 ID 和增量提示。`bench.mjs [插件目录]` 测量本地工具解析、附件准备和带磁盘缓存的模拟对话。要检查已安装的 Magpie 宿主，运行 `node scripts/host-check.mjs <magpie-bun路径> <host.js路径> [插件目录]`。
 
-v0.8.0 在 Windows 上通过 Node 和 Magpie Bun 各 164 项测试。使用真实 Claude Code、隔离的 Magpie 网关和模拟 CLI 验证了普通、Fast、Ultrafast 三档选择。未据此验证实际云端加速幅度、积分倍率或 Claude Desktop 端到端表现。
+在 Windows 上使用真实 Claude Code、隔离的 Magpie 网关和模拟 CLI 验证了速度选择和等待状态事件。网关测试覆盖中止、无进展超时以及两种情况下的增量续接。模拟测试无法验证云端服务实际接受续接的成功率、积分倍率或 Claude Desktop 的界面表现。
 
 ## English
 
@@ -324,6 +336,14 @@ magpie plugin login perplexity-cli
 magpie provider models perplexity-cli
 perplexity computer models --efforts --json
 ```
+
+### Continue after stopping
+
+Stay in the same Claude conversation and send the next instruction with the same account, model, speed and effort. A previous tool operation may already have changed files. Check current state before repeating it.
+
+With `recoverInterrupted: true` (default), the plugin matches the latest checkpoint against the identified conversation, verifies the account and queries the exact cloud thread. A confirmed cancellation on a matching private thread permits incremental continuation from the last completed exchange. This check also covers v0.8 checkpoints. A missing or expired checkpoint may require uploading client history to a new cloud thread in the same Claude conversation. If a stop is unconfirmed, check the session before sending again.
+
+`progressMs` defaults to `15000`. Streaming requests can show elapsed time and status in a separate thinking block. Clients may hide it. JSON responses and assistant text stay clean. `idleTimeoutMs` defaults to `180000`: a stalled CLI turn is interrupted with `idle_timeout` and the plugin requests a remote stop when it has a thread ID. No chat is automatically replayed. Increase this interval for long silent reasoning. Set either option to `0` to disable that feature independently. The overall timeout still applies.
 
 ### Fast and Ultrafast
 
@@ -360,7 +380,7 @@ Browser profiles contain CLI credentials. They live in `%LOCALAPPDATA%\magpie-pe
 
 The cache is `magpie-perplexity-cli-plus` under `XDG_CACHE_HOME` when set, otherwise `%LOCALAPPDATA%` on Windows or `~/.cache` on Unix. `sessions.store` and additional `sessions.store.<hash>` files contain compressed, **unencrypted** conversation text and tool results. Up to 64 snapshots per store are eligible for reuse for one hour. Older data can remain until the next write. Disable the plugin before deleting those files. Model catalogs use `models.json.<hash>`.
 
-Update the existing folder between tasks, toggle the plugin off and on, then refresh models. Version 0.8 reads session stores from 0.3–0.7. Versions before 0.6 cannot read the shared-prefix format used by longer sessions. Remove additional accounts before downgrading to a version earlier than 0.7.
+Update the existing folder between tasks, toggle the plugin off and on, then refresh models. Version 0.9 reads session stores from 0.3–0.8. Versions before 0.6 cannot read the shared-prefix format used by longer sessions. Remove additional accounts before downgrading to a version earlier than 0.7.
 
 ### How it works and known limits
 
