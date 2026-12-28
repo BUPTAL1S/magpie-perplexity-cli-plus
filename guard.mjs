@@ -1,5 +1,6 @@
 // Judges each NDJSON event. Whitelist: nothing runs on a device, no shell anywhere, and in the
 // cloud only the read-only ingesters, citations and the media pipeline pass — everything else stops the turn.
+import { safeWindowsName, sameFolder, windows } from "./platform.mjs";
 const HARMLESS_ITEMS = new Set(["user_message", "user_response", "note", "update", "answer_markdown", "notice", "artifact"]);
 const MEDIA_SKILL = /^((media|image|video|audio)([-_](gen|generation|generator|creation|tools?))?|file-citations)$/i;
 const ANY_EXT = /\.(?=[a-z0-9]*[a-z])[a-z0-9]{1,10}(?![\w.])/gi;
@@ -28,8 +29,12 @@ export function judge(event, { names = [], resumed = false, assetsDir } = {}) {
   if (event.type === "assets.saved") {
     // Saving into this one folder is the plugin's own doing — the only way generated files leave
     // the cloud. Any other folder, or a suspicious file name, is a stop.
-    if (!assetsDir || event.folder !== assetsDir) return { kind: "device", why: "CLI 把文件保存到了插件指定目录之外" };
-    for (const f of event.files ?? []) if (typeof f?.name !== "string" || /[\/\\]/.test(f.name)) return { kind: "device", why: `云端保存了可疑的文件名 ${JSON.stringify(f?.name ?? null)}` };
+    if (!sameFolder(event.folder, assetsDir)) return { kind: "device", why: "CLI 把文件保存到了插件指定目录之外" };
+    for (const f of event.files ?? []) {
+      if (typeof f?.name !== "string" || !f.name || /[\/\\]|^\.{1,2}$/.test(f.name) || (windows && !safeWindowsName(f.name))) {
+        return { kind: "device", why: "云端保存了可疑的文件名" };
+      }
+    }
     return null;
   }
   // Whatever the event is called: one that carries an item or names a tool is judged like any other.

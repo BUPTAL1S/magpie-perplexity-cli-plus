@@ -1,16 +1,15 @@
 // Which cloud session already holds a conversation, and what it has to be told to be up to date.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { deflateSync, inflateSync } from "node:zlib";
 import fs from "node:fs";
+import path from "node:path";
 import { isSystem, systemOf, textOf, toolsOf } from "./prompt.mjs";
 import { tagsIn } from "./media.mjs";
+import { canonicalJson } from "./toolcalls.mjs";
 
 const SESSION_MS = 60 * 60_000, SESSIONS = 64;
 
 export const hash = (s) => createHash("sha256").update(s).digest("hex").slice(0, 10);
-
-// key order carries no meaning, and clients rebuild argument objects
-const sorted = (v) => Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
 
 // Inline data URLs can be megabytes of noise. Embedded images become their tag — the exact same
 // substitution normalizeMedia makes — so stored replies and client echoes compare equal either way.
@@ -19,24 +18,49 @@ const shrink = (s) => s.replace(/data:([\w/+.-]+);base64,([A-Za-z0-9+/=]{256,})/
 // a request with many images attaches only the newest; that an old one stays out doesn't change its message
 const LEFT_OUT = /(\[\w+ att-[0-9a-f]{8}\.\w+), not attached: [^\]]*\]/g;
 
+// Kept only for the lifetime of a snapshot. Never trust JS object identity:
+// clients may rebuild a request, edit history in place or reorder arguments.
+const rawCalls = new WeakMap();
+function sameInput(old, m) {
+  if (!old || old.role !== m.role || old.id !== (m.tool_call_id ?? null) || old.text !== (m.content ?? "")) return false;
+  if (!m.tool_calls?.length) return old.calls === "[]";
+  const before = rawCalls.get(old);
+  return before?.length === m.tool_calls.length && before.every(([id, name, args], i) => {
+    const call = m.tool_calls[i];
+    return id === call.id && name === call.function?.name && args === call.function?.arguments;
+  });
+}
+
 function canon(m) {
   const calls = (m.tool_calls ?? []).map((c) => {
     let a = c.function?.arguments ?? "";
-    try { a = JSON.stringify(sorted(typeof a === "string" ? JSON.parse(a) : a)); } catch { /* as sent */ }
+    try { a = canonicalJson(typeof a === "string" ? JSON.parse(a) : a); } catch { /* as sent */ }
     return [c.id, c.function?.name, a];
   });
-  return { role: m.role, text: shrink(tagsIn(textOf(m.content).trim())).replace(LEFT_OUT, "$1]"), calls: JSON.stringify(calls), id: m.tool_call_id ?? null };
+  const record = { role: m.role, text: shrink(tagsIn(textOf(m.content).trim())).replace(LEFT_OUT, "$1]"), calls: JSON.stringify(calls), id: m.tool_call_id ?? null };
+  if (calls.length && m.tool_calls.every((c) => typeof c.function?.arguments === "string" && c.function.arguments.length <= 8192)) {
+    rawCalls.set(record, m.tool_calls.map((c) => [c.id, c.function.name, c.function.arguments]));
+  }
+  return record;
 }
 
-export const snapshot = (body, reply) => ({
-  system: systemOf(body.messages),
-  tools: toolsOf(body.tools),
-  msgs: [...body.messages, ...(reply ? [reply] : [])].filter((m) => !isSystem(m)).map(canon),
-});
+export function snapshot(body, reply, tools = toolsOf(body.tools), previous, stats) {
+  const msgs = [];
+  for (const m of body.messages) {
+    if (isSystem(m)) continue;
+    const before = previous?.[msgs.length];
+    if (sameInput(before, m)) {
+      msgs.push(before);
+      if (stats) stats.historyHits++;
+    } else msgs.push(canon(m));
+  }
+  if (reply) msgs.push(canon(reply));
+  return { system: systemOf(body.messages), tools, msgs };
+}
 
 // Lengths and hashes only, so the log shows which part moved between turns without holding any of it.
-export function shape(body) {
-  const now = snapshot(body), part = (s) => [s.length, hash(s)];
+export function shape(now) {
+  const part = (s) => [s.length, hash(s)];
   return { system: part(now.system), tools: part(JSON.stringify(now.tools)), count: now.msgs.length, last: now.msgs.slice(-8).map((m) => [m.role, ...part(m.text + m.calls)]) };
 }
 
@@ -50,20 +74,23 @@ function alike(a, b) {
 
 const OURS = /^call_[0-9a-f]{24}$/;
 const callsOf = (m) => JSON.parse(m.calls);
+const provenById = (msgs) => msgs.some((m) => m.calls !== "[]" && callsOf(m).some(([id]) => OURS.test(id)));
 
 // \u2192 { changed } when `now` is the held history, else { stop }: the first message that rules it out.
 // Both carry only positions, lengths and hashes, so they can go into the log.
 function compare(held, now) {
   // the random call IDs this plugin makes, all matching, prove it is the same conversation
-  const proof = held.some((m) => callsOf(m).some(([id]) => OURS.test(id)));
+  const proof = provenById(held);
   const changed = [];
   const part = (v) => [String(v).length, hash(String(v))];
   const note = (i, field) => ({ i, role: held[i].role, field, held: part(held[i][field]), now: part(now[i][field]) });
   for (let i = 0; i < held.length; i++) {
     const a = held[i], b = now[i];
+    if (a === b) continue;
     for (const field of ["role", "id"]) if (a[field] !== b[field]) return { stop: note(i, field) };
-    const x = callsOf(a), y = callsOf(b), called = x.length > 0;
+    const called = a.calls !== "[]";
     if (a.calls !== b.calls) {
+      const x = callsOf(a), y = callsOf(b);
       if (!proof || x.length !== y.length || x.some(([id, name], j) => id !== y[j][0] || name !== y[j][1])) return { stop: note(i, "calls") };
       changed.push(note(i, "calls"));
     }
@@ -79,8 +106,10 @@ function compare(held, now) {
 // Some clients end each request with a passing user message (a memory or context block) and leave it
 // out of the history afterwards, at once or when the tool calls that followed are done. → the held session
 // without that message, or null when there is none: the last user message, with other input before it.
+const lastUsers = new WeakMap();
 function withoutPassing(s) {
-  const at = s.msgs.findLastIndex((m) => m.role === "user"), input = ["user", "tool", "function"];
+  if (!lastUsers.has(s)) lastUsers.set(s, s.msgs.findLastIndex((m) => m.role === "user"));
+  const at = lastUsers.get(s), input = ["user", "tool", "function"];
   if (at < 1 || !input.includes(s.msgs[at - 1].role)) return null;
   return { ...s, msgs: s.msgs.toSpliced(at, 1), withdrawn: s.msgs[at].text };
 }
@@ -93,14 +122,18 @@ export function diffLines(before, after) {
   while (x > top && y > top && a[x - 1] === b[y - 1]) { x--; y--; }
   const n = x - top, m = y - top;
   if ((n + 1) * (m + 1) > 4_000_000) return null;
-  const t = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) t[i][j] = a[top + i] === b[top + j] ? t[i + 1][j + 1] + 1 : Math.max(t[i + 1][j], t[i][j + 1]);
+  // One allocation even for a large deletion with very few lines on the other side.
+  const width = m + 1, t = new Int32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+    const pos = i * width + j;
+    t[pos] = a[top + i] === b[top + j] ? t[pos + width + 1] + 1 : Math.max(t[pos + width], t[pos + 1]);
+  }
   const out = [];
   let i = 0, j = 0, open = false;
   while (i < n || j < m) {
     if (i < n && j < m && a[top + i] === b[top + j]) { i++; j++; open = false; continue; }
     if (!open) { open = true; out.push(top + j > 0 ? `@@ after the line: ${b[top + j - 1]}` : "@@ at the very start"); }
-    if (j >= m || (i < n && t[i + 1][j] >= t[i][j + 1])) out.push(`- ${a[top + i++]}`);
+    if (j >= m || (i < n && t[(i + 1) * width + j] >= t[i * width + j + 1])) out.push(`- ${a[top + i++]}`);
     else out.push(`+ ${b[top + j++]}`);
   }
   return out.join("\n");
@@ -124,12 +157,17 @@ function describe(held, now, changed, others) {
     if (d === null) return null;
     out.push(`The agent instructions were edited. Lines marked - no longer apply, lines marked + now do:\n${d}`);
   }
-  const old = new Map(held.tools.map((t) => [t.name, JSON.stringify(t)]));
-  const edited = now.tools.filter((t) => old.get(t.name) !== JSON.stringify(t));
-  const gone = held.tools.filter((t) => !now.tools.some((u) => u.name === t.name)).map((t) => t.name);
-  const off = now.tools === held.tools; // no tools this turn: nothing to say about them
-  if (!off && edited.length) out.push(`These client tool definitions are new or changed:\n${edited.map((t) => JSON.stringify(t)).join("\n")}`);
-  if (!off && gone.length) out.push(`These client tools no longer exist: ${gone.join(", ")}`);
+  if (now.tools !== held.tools && toolsJson(now.tools) !== toolsJson(held.tools)) {
+    const old = new Map(held.tools.map((t) => [t.name, JSON.stringify(t)]));
+    const edited = [];
+    for (const t of now.tools) {
+      const definition = JSON.stringify(t);
+      if (old.get(t.name) !== definition) edited.push(definition);
+      old.delete(t.name);
+    }
+    if (edited.length) out.push(`These client tool definitions are new or changed:\n${edited.join("\n")}`);
+    if (old.size) out.push(`These client tools no longer exist: ${[...old.keys()].join(", ")}`);
+  }
   for (const { i, field } of changed) {
     const m = now.msgs[i];
     if (field === "calls") {
@@ -149,47 +187,132 @@ function describe(held, now, changed, others) {
 }
 
 // Cloud sessions live a day; only the plugin's own memory limited them to one load.
-// The store is gzipped JSON, mode 600, written atomically: it holds conversation text,
+// The store is compressed JSON, mode 600 on POSIX, written atomically: it holds conversation text,
 // so it stays on this machine and the README says as much.
 const whole = (s) => typeof s?.threadId === "string" && typeof s.system === "string" && [s.tools, s.names, s.msgs].every(Array.isArray)
-  && s.msgs.every((m) => typeof m?.text === "string" && /^\[.*\]$/s.test(m.calls));
+  && s.tools.every((t) => typeof t?.name === "string") && s.names.every((name) => typeof name === "string")
+  && s.msgs.every((m) => typeof m?.text === "string" && typeof m.calls === "string" && (m.calls === "[]" || callsOf(m).every(Array.isArray)));
+
+// Snapshots share almost the entire history. Store each distinct string once,
+// including large prompts that fall outside the compressor's history window.
+// Keep used snapshots: their presence disambiguates forks after a reload.
+const toolText = new WeakMap();
+function toolsJson(tools) {
+  if (!toolText.has(tools)) toolText.set(tools, JSON.stringify(tools));
+  return toolText.get(tools);
+}
+function packStore(held) {
+  const strings = [], indices = new Map();
+  const ref = (s) => {
+    if (!indices.has(s)) indices.set(s, strings.push(s) - 1);
+    return indices.get(s);
+  };
+  // Matching snapshots already share their immutable message objects. Preserve
+  // that sharing across reloads instead of writing the same records up to 64 times.
+  const messages = [], positions = new Map();
+  const position = (m) => {
+    if (!positions.has(m)) {
+      positions.set(m, messages.length);
+      messages.push({ ...m, text: ref(m.text), calls: ref(m.calls) });
+    }
+    return positions.get(m);
+  };
+  // On long tool runs even the index arrays repeat most of the same numbers.
+  // Reference a *prior* record in this same atomic file. Eviction, branching or
+  // a reload cannot leave a reference to a missing record from a previous file.
+  const last = new Map();
+  let version = 3;
+  const sessions = held.map((s, i) => {
+    const base = last.get(s.scope);
+    last.set(s.scope, i);
+    const prev = held[base]?.msgs;
+    let shared = 0;
+    if (prev) {
+      const length = Math.min(s.msgs.length, prev.length);
+      while (shared < length && s.msgs[shared] === prev[shared]) shared++;
+    }
+    const meta = { ...s, system: ref(s.system), tools: ref(toolsJson(s.tools)) };
+    if (shared < 32) return { ...meta, msgs: s.msgs.map(position) };
+    version = 4;
+    return { ...meta, base, shared, msgs: s.msgs.slice(shared).map(position) };
+  });
+  return { version, strings, messages, sessions };
+}
+
 function readStore(file) {
   try {
-    const list = JSON.parse(inflateSync(fs.readFileSync(file)).toString("utf8"));
-    return Array.isArray(list) ? list.filter(whole) : [];
+    const data = JSON.parse(inflateSync(fs.readFileSync(file)).toString("utf8"));
+    const legacy = Array.isArray(data);
+    if (!legacy && (![2, 3, 4].includes(data.version) || !Array.isArray(data.strings) || !Array.isArray(data.sessions))) return [];
+    const list = [], definitions = new Map(), decoded = new Map();
+    const get = (i) => Number.isSafeInteger(i) ? data.strings[i] : undefined;
+    const decode = (m) => ({ ...m, text: get(m?.text), calls: get(m?.calls) });
+    const messages = data.version >= 3 ? data.messages.map(decode) : null;
+    for (const [index, s] of (legacy ? data : data.sessions).entries()) {
+      try {
+        if (!legacy) {
+          if (!definitions.has(s.tools)) definitions.set(s.tools, JSON.parse(get(s.tools)));
+          s.tools = definitions.get(s.tools);
+          s.system = get(s.system);
+          s.msgs = messages ? s.msgs.map((i) => Number.isSafeInteger(i) ? messages[i] : undefined) : s.msgs.map(decode);
+          if (data.version === 4 && (s.base != null || s.shared != null)) {
+            const earlier = decoded.get(s.base);
+            if (!earlier || earlier.scope !== s.scope || !Number.isSafeInteger(s.shared)
+              || s.shared < 1 || s.shared > earlier.msgs.length) continue;
+            s.msgs = earlier.msgs.slice(0, s.shared).concat(s.msgs);
+          }
+        }
+        delete s.base;
+        delete s.shared;
+        if (whole(s)) { list.push(s); decoded.set(index, s); }
+      } catch { /* skip only this damaged snapshot */ }
+    }
+    return list;
   } catch { return []; }
 }
 function writeStore(file, held) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
   try {
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, deflateSync(JSON.stringify(held)), { mode: 0o600 });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmp, deflateSync(JSON.stringify(packStore(held)), { level: 1 }), { mode: 0o600, flag: "wx" });
     fs.renameSync(tmp, file);
-  } catch { /* memory only this time */ }
+  } catch { try { fs.unlinkSync(tmp); } catch { /* memory only this time */ } }
 }
 
 export function createSessions({ storeFile } = {}) {
   let held = storeFile ? readStore(storeFile).filter((s) => Date.now() - s.at <= SESSION_MS).slice(-SESSIONS) : [];
   const persist = () => { if (storeFile) writeStore(storeFile, held); };
   return {
+    // This is only a normalization hint. take() still checks every competing
+    // history and makes the exclusive claim before starting the CLI.
+    snapshot(key, body, tools, scope = "", stats) {
+      const latest = held.findLast((s) => s.key === key && (s.scope ?? "") === scope && Date.now() - s.at <= SESSION_MS);
+      return snapshot(body, undefined, tools, latest?.msgs, stats);
+    },
     // \u2192 { session, fresh, changes, changed } | { miss, diff }. A session is handed out once: a regenerated reply starts afresh.
-    take(key, body) {
+    take(key, body, scope = "", now = snapshot(body)) {
       const talk = body.messages.filter((m) => !isSystem(m));
       const cut = talk.findLastIndex((m) => m.role === "assistant") + 1;
       if (!cut) return { miss: "first_turn" };
       if (cut === talk.length || !talk.slice(cut).every((m) => ["user", "tool", "function"].includes(m.role))) return { miss: "no_new_input" };
-      const now = snapshot(body);
       held = held.filter((s) => Date.now() - s.at <= SESSION_MS);
       if (!held.length) return { miss: "no_sessions" }; // nothing kept: just loaded, or all expired
-      const same = held.filter((s) => s.key === key);
+      const scoped = held.filter((s) => (s.scope ?? "") === scope);
+      const same = scoped.filter((s) => s.key === key);
       if (!same.length) return { miss: "other_model_or_effort" };
       // A session may also end earlier: another model answered in between, or that session is gone, and those messages are new to it.
       // Those of other models can't be used, but may show that a match belongs to another chat.
-      const long = held.flatMap((s) => [s, withoutPassing(s)].filter((was) => was && was.msgs.length <= cut).map((was) => ({ s, was })));
+      const long = scoped.flatMap((s) => [s, withoutPassing(s)].filter((was) => was && was.msgs.length <= cut).map((was) => ({ s, was })));
       const lengths = { cut, held: same.slice(-8).map((s) => s.msgs.length) };
       if (!long.some(({ s }) => s.key === key)) return { miss: "no_session_this_length", diff: lengths };
       const found = [], fits = [];
       let near, used = false;
+      // Only candidates ending at the same position compete. Once a usable
+      // length is found we still check every tie, including used and foreign
+      // snapshots, but can skip comparing all shorter prefixes.
+      long.sort((a, b) => b.was.msgs.length - a.was.msgs.length);
       for (const { s, was } of long) {
+        if (found.length && was.msgs.length < found[0].end) break;
         const { stop, changed } = compare(was.msgs, now.msgs), end = was.msgs.length;
         if (stop) { if (s.key === key && (!near || stop.i > near.i)) near = stop; continue; }
         const cost = new Set(changed.map((c) => c.i)).size + (s.system === now.system ? 0 : 1) + (was === s ? 0 : 1);
@@ -206,17 +329,30 @@ export function createSessions({ storeFile } = {}) {
       // IDs prove whose session it is. Two chats can get the same words back, however long, so without that proof
       // every message must be the same, and no other session may fit, not even one already handed out. With it,
       // none may fit as well or better: a chat copied in the client shares the IDs.
-      const proven = s.msgs.some((m) => callsOf(m).some(([id]) => OURS.test(id)));
+      const proven = provenById(s.msgs);
       const said = s.msgs.reduce((n, m) => n + (m.role === "assistant" ? Buffer.byteLength(m.text) : 0), 0);
       const doubtful = was !== s || (s.system !== now.system && !alike(s.system, now.system));
       const distinct = proven || (!changed.length && (s.msgs.some((m) => m.calls !== "[]") || said >= (doubtful ? 200 : 20)));
       const rival = fits.some((f) => f.s !== s && f.end === end && (!proven || (cost && f.cost <= cost)));
       if ((cost && !distinct) || rival) return { miss: "ambiguous" };
       // with most of the conversation new to it, an old session saves nothing
-      const size = (msgs) => msgs.reduce((n, m) => n + m.text.length + m.calls.length, 0), whole = now.system.length + size(now.msgs);
-      if (end < cut && size(now.msgs.slice(end)) > whole / 2) return { miss: "too_far_behind" };
+      const size = (msgs) => msgs.reduce((n, m) => n + m.text.length + m.calls.length, 0);
+      const half = () => (now.system.length + size(now.msgs)) / 2;
+      if (end < cut && size(now.msgs.slice(end)) > half()) return { miss: "too_far_behind" };
       const changes = describe(was, body.tool_choice === "none" ? { ...now, tools: was.tools } : now, changed, now.msgs.slice(end, cut).filter((m) => m.role === "assistant").length);
-      if (changes === null || (changes.length > 8_000 && changes.length > whole / 2)) return { miss: "too_much_changed" };
+      if (changes === null || (changes.length > 8_000 && changes.length > half())) return { miss: "too_much_changed" };
+      // Reuse immutable parts of a matching snapshot in memory, too.
+      if (now.system === was.system) now.system = was.system;
+      if (toolsJson(now.tools) === toolsJson(was.tools)) now.tools = was.tools;
+      const edited = new Set(changed.map((c) => c.i));
+      for (let i = 0; i < end; i++) {
+        const before = was.msgs[i], current = now.msgs[i];
+        if (edited.has(i) || before === current) continue;
+        // Rebuild the in-memory comparison hint once after reading a disk
+        // snapshot. It is safe only after the canonical calls compared equal.
+        if (!rawCalls.has(before) && rawCalls.has(current)) rawCalls.set(before, rawCalls.get(current));
+        now.msgs[i] = before;
+      }
       s.used = true;
       persist(); // a handed-out session stays taken even across a reload
       // counts only, for the log
@@ -226,8 +362,9 @@ export function createSessions({ storeFile } = {}) {
     // The turn it was handed out for was never sent, so the session is as it was.
     giveBack(s) { s.used = false; persist(); },
     // `tools`: the definitions the session was really given. `cut`: what of the reply the client never got, as counts.
-    put(key, body, reply, threadId, names, { tools = toolsOf(body.tools), cut } = {}) {
-      held.push({ key, threadId, names, at: Date.now(), ...snapshot(body, reply), tools, ...(cut ? { cut } : {}) });
+    put(key, body, reply, threadId, names, { now = snapshot(body), tools = now.tools, cut, scope } = {}) {
+      const msgs = reply ? [...now.msgs, canon(reply)] : now.msgs;
+      held.push({ key, threadId, names, at: Date.now(), system: now.system, msgs, tools, ...(cut ? { cut } : {}), ...(scope ? { scope } : {}) });
       if (held.length > SESSIONS) held.splice(Math.max(0, held.findIndex((s) => s.used)), 1);
       persist();
     },

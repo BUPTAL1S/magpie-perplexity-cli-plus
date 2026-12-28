@@ -6,6 +6,8 @@ import { lookup } from "node:dns/promises";
 import fs from "node:fs";
 import { BlockList, isIP } from "node:net";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { childEnv, curlBin, localWindowsPath, windows } from "./platform.mjs";
 
 const EXT = {
   __proto__: null, // a type such as "constructor" is not one
@@ -18,6 +20,43 @@ const BY_EXT = Object.assign(Object.create(null), Object.fromEntries(Object.entr
 const KIND = (ext) => ext === "pdf" ? "document" : /^mp3|wav|m4a|aac|ogg|flac$/.test(ext) ? "audio" : /^mp4|mov|webm|mkv|avi|mpeg$/.test(ext) ? "video" : "image";
 export const MAX_BYTES = 20 * 1024 * 1024, MAX_PER_TURN = 24, FETCH_MS = 15_000, FETCH_ALL_MS = 45_000; // uploads cap at 25 MiB per file
 export const hash10 = (buf) => createHash("sha256").update(buf).digest("hex").slice(0, 10);
+
+// Private to one plugin instance. Bound both bytes and entry count across all
+// sessions, and keep only digests of paths and data URLs in the index.
+export function createMediaCache(maxBytes = 32 * 1024 * 1024) {
+  const entries = new Map();
+  let bytes = 0;
+  const remove = (key) => {
+    bytes -= entries.get(key).buf.length;
+    entries.delete(key);
+  };
+  return {
+    clear() { entries.clear(); bytes = 0; },
+    load(scope, url, stamp, read, stats) {
+      if (!maxBytes || !scope) return read();
+      const key = createHash("sha256").update(scope).update("\0").update(url).digest("hex");
+      const now = Date.now();
+      for (const [id, entry] of entries) {
+        if (now - entry.at < 300_000) break;
+        remove(id);
+      }
+      let item = entries.get(key);
+      if (item) remove(key);
+      if (item && item.stamp === stamp) {
+        if (stats) stats.mediaHits++;
+      } else {
+        const result = read();
+        if (!result.buf?.length || result.buf.length > Math.min(maxBytes, MAX_BYTES) || !EXT[result.mime]) return result;
+        item = { ...result, stamp, hash: hash10(result.buf) };
+      }
+      item.at = now;
+      entries.set(key, item);
+      bytes += item.buf.length;
+      while (bytes > maxBytes || entries.size > 64) remove(entries.keys().next().value);
+      return item;
+    },
+  };
+}
 
 const sniff = (buf) =>
   buf.length > 8 && buf.readUInt32BE(0) === 0x89504e47 ? "image/png"
@@ -87,9 +126,9 @@ function hop(url, addresses, ms, signal, env = process.env) {
   const { hostname, port, protocol } = new URL(url), at = port || (protocol === "https:" ? 443 : 80);
   const proxy = proxyFor(url, env), pin = !addresses.length || isIP(hostname.replace(/^\[|\]$/g, "")) ? [] : ["--resolve", `${hostname}:${at}:${addresses.map((a) => a.includes(":") ? `[${a}]` : a).join(",")}`];
   // through the environment, because a proxy URL may hold a password
-  const vars = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_proxy$/i.test(k))), ...(proxy ? { all_proxy: proxy } : {}) };
+  const vars = { ...childEnv({ proxy: false }), ...(proxy ? { all_proxy: proxy } : {}) };
   return new Promise((done) => {
-    const child = spawn("/usr/bin/curl", ["-q", "-s", "--globoff", "--proto", "=http,https", "--max-time", String(Math.ceil(ms / 1000)), ...pin, "-w", "%{stderr}%{http_code} %{redirect_url}", url], { env: vars, stdio: ["ignore", "pipe", "pipe"], signal, killSignal: "SIGKILL" });
+    const child = spawn(curlBin, ["-q", "-s", "--globoff", "--proto", "=http,https", "--max-time", String(Math.ceil(ms / 1000)), ...pin, "-w", "%{stderr}%{http_code} %{redirect_url}", url], { env: vars, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false, signal, killSignal: "SIGKILL" });
     const got = [];
     let size = 0, said = "";
     child.stdout.on("data", (d) => { size += d.length; if (size > MAX_BYTES) { got.length = 0; child.kill("SIGKILL"); } else got.push(d); });
@@ -98,24 +137,52 @@ function hop(url, addresses, ms, signal, env = process.env) {
     child.once("close", (exit) => {
       const [, code, next] = /^(\d{3}) (.*)$/s.exec(said) ?? [];
       if (size > MAX_BYTES) done({ err: "too large" });
-      else if (exit !== 0) done({ err: "fetch_failed" });
+      else if (exit !== 0) done({ err: "fetch_failed", transient: [6, 7, 18, 28, 52, 55, 56].includes(exit) && (!code || code === "000" || /^2/.test(code)) });
       else if (/^3/.test(code) && next) done({ next });
       else done(!/^2/.test(code) ? { err: "fetch_failed" } : size ? { buf: Buffer.concat(got) } : { err: "empty_response" });
     });
   });
 }
 
-async function download(url, { look, env, allow = (u) => fetchable(u, { env, look }), signal, until }) {
+// DNS may outlive its caller. Stop waiting at the same deadline as the download.
+async function resolveWithin(allow, url, signal, ms) {
+  let timer, abort;
+  const left = new Promise((resolve) => {
+    abort = () => resolve(undefined);
+    timer = setTimeout(abort, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+  try { return await Promise.race([left, allow(url)]); }
+  finally { clearTimeout(timer); signal?.removeEventListener("abort", abort); }
+}
+
+async function download(url, { look, env, allow = (u) => fetchable(u, { env, look }), signal, until, stats }) {
   try {
     until = Math.min(until, Date.now() + FETCH_MS);
-    for (let i = 0; i < 6; i++) {
+    let retried = false;
+    for (let redirects = 0; redirects < 6;) {
       const left = until - Date.now();
       if (left <= 0 || signal?.aborted || !/^https?:\/\//i.test(url)) break;
-      const addresses = await allow(url);
-      if (!addresses) return { err: "private_address" };
-      const got = await hop(new URL(url).href, addresses, left, signal, env);
+      let got;
+      try {
+        const addresses = await resolveWithin(allow, url, signal, left);
+        if (addresses === null) return { err: "private_address" };
+        const remaining = until - Date.now();
+        if (!addresses || signal?.aborted || remaining <= 0) break;
+        got = await hop(new URL(url).href, addresses, remaining, signal, env);
+      } catch (e) {
+        if (!["EAI_AGAIN", "ETIMEDOUT", "ECONNRESET"].includes(e.code)) throw e;
+        got = { err: "fetch_failed", transient: true };
+      }
+      if (got.transient && !retried && !signal?.aborted && until - Date.now() > 500) {
+        retried = true;
+        await delay(200, undefined, { signal });
+        if (stats) stats.mediaRetries++;
+        continue; // resolve and check this address again, within the original budget
+      }
       if (!got.next) return got;
       url = got.next;
+      redirects++;
     }
   } catch { /* no such host, or not a URL */ }
   return { err: "fetch_failed" };
@@ -123,19 +190,28 @@ async function download(url, { look, env, allow = (u) => fetchable(u, { env, loo
 
 async function readPart(url, options) {
   if (typeof url !== "string" || !url) return { err: "empty_url" };
+  const load = (stamp, read) => options.cache ? options.cache.load(options.scope, url, stamp, read, options.stats) : read();
   if (url.startsWith("data:")) {
-    const d = dataUrl(url);
-    if (!d) return { err: "bad_data_url" };
-    return { buf: d.raw, mime: d.mime };
+    return load("inline", () => {
+      const d = dataUrl(url);
+      return d ? { buf: d.raw, mime: d.mime } : { err: "bad_data_url" };
+    });
   }
   if (url.startsWith("file:")) {
     try {
-      const file = fileURLToPath(url), stat = fs.statSync(file); // a device or a pipe could be read forever
+      const file = fileURLToPath(url);
+      if (windows && !localWindowsPath(file)) return { err: "file_unreadable" };
+      const stat = fs.statSync(file, { bigint: true }); // a device or a pipe could be read forever
       if (!stat.isFile()) return { err: "file_unreadable" };
       if (stat.size > MAX_BYTES) return { err: "too large" };
+      // Permissions can change without a new modification time.
+      if (options.cache && options.scope) fs.accessSync(file, fs.constants.R_OK);
       // its own bytes have to say it is media: a name given in the request proves nothing
-      const buf = fs.readFileSync(file);
-      return { buf, mime: sniff(buf) ?? "unknown", local: true };
+      const stamp = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode].join(":");
+      return load(stamp, () => {
+        const buf = fs.readFileSync(file);
+        return { buf, mime: sniff(buf) ?? "unknown", local: true };
+      });
     } catch { return { err: "file_unreadable" }; }
   }
   if (/^https?:\/\//i.test(url)) return download(url, options);
@@ -195,7 +271,7 @@ export function tagsIn(text, collect) {
 
 // → { messages: copy with tags in place of media parts, media: [{name, buf, hash, mime, kind}], notes }
 // Tags look like `[image att-ab12cd34.png]` so session matching stays stable across turns.
-export async function normalizeMedia(messages, { allow, look, env, signal } = {}) {
+export async function normalizeMedia(messages, { allow, look, env, signal, cache, scope, stats } = {}) {
   const parts = [];
   for (const part of mediaParts(messages)) parts.push(part);
   for (const p of parts) if (p.dataUrlInline) p.url = p.dataUrlInline;
@@ -218,7 +294,8 @@ export async function normalizeMedia(messages, { allow, look, env, signal } = {}
   for (const { mi, pi, url, filename } of parts.toReversed()) {
     let tag;
     const full = byHash.size >= MAX_PER_TURN;
-    const got = read.get(url) ?? (full && /^https?:/i.test(url) ? { err: "too many" } : await readPart(url, { allow, look, env, signal, until }));
+    signal?.throwIfAborted();
+    const got = read.get(url) ?? (full && /^https?:/i.test(url) ? { err: "too many" } : await readPart(url, { allow, look, env, signal, until, cache, scope, stats }));
     read.set(url, got);
     if (got.err === "too large" || got.err === "too many") tag = `[media part omitted: ${got.err}]`;
     else if (got.err) tag = `[media part omitted: unreadable (${got.err})]`;
@@ -229,7 +306,7 @@ export async function normalizeMedia(messages, { allow, look, env, signal } = {}
       if (got.buf.length > MAX_BYTES) tag = `[media part omitted: too large (${Math.round(got.buf.length / 1048576)} MB)]`;
       else if (!mime || !EXT[mime]) tag = `[media part omitted: unsupported type ${got.mime || "unknown"}]`;
       else {
-        const key = hash10(got.buf);
+        const key = got.hash ?? hash10(got.buf);
         collect(got.buf, mime, key);
         tag = `[${tagWord[KIND(EXT[mime])]} att-${key.slice(0, 8)}.${EXT[mime]}${byHash.has(key) ? "" : OVER}]`;
         if (url.startsWith("http")) notes.push(`fetched:${key}`);

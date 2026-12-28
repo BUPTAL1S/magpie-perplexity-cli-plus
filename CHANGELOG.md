@@ -1,0 +1,72 @@
+# Changelog
+
+## 0.8.0
+
+- 读取每个账号的 `speeds`，向 Magpie 声明 Fast、Ultrafast 档位。支持原生闪电按钮，默认普通速度。加速可能消耗更多额度或积分。
+- 按 CLI 目录中的实际模型 ID 选择速度，推理强度独立设置。`showSpeedModels: true` 可额外列出加速模型，方便没有速度开关的客户端选择。
+- 按档位和目标模型隔离续接。拒绝无效、冲突、不可用或仅由磁盘缓存提供的加速请求。诊断日志新增 `serviceTier`。
+- Advertise each account's Fast and Ultrafast tiers to Magpie, with normal speed by default. Faster tiers may cost more.
+- Use the CLI's speed model IDs independently of effort. Enable `showSpeedModels` for separate selectable entries.
+- Isolate resumable threads by speed and target model. Reject conflicting, unavailable or unverified upgrades. Log `serviceTier` when diagnostics are enabled.
+
+## 0.7.0
+
+- 接入 Magpie 多账号路由。保留默认 CLI 登录，支持从 Magpie 发起浏览器登录，或导入已登录的本地 `PPLX_HOME`。
+- 按账号和配置目录隔离模型、会话及附件，按邮箱隔离冷却和积分保护。`maxConcurrent` 和 `maxQueued` 仍对整个插件生效。
+- 对话排队结束后核对 CLI 邮箱，账号不符时停止。额外的状态查询耗时记入 `accountCheckMs`。
+- 上报套餐已用百分比，`routeByUsage: false` 可切回仅展示。切换账号可能把历史发给新账号；敏感任务请使用严格会话保持并关闭其他备用路由。
+- 旧插件会忽略额外账号的目录。降级前先在 Magpie 移除额外账号。移除账号不会注销本地 CLI。
+- Enable native Magpie account routing with default, browser and existing-profile sign-in. Verify identity after queueing, before each send.
+- Isolate catalogs, sessions and media by profile and apply cooldowns and credit protection per email. Share the global queue and concurrency limits.
+- Report included usage to Magpie unless `routeByUsage` is false. Account changes can share client history; use strict affinity for private work.
+- Remove extra accounts before downgrading: older releases ignore their profile paths. Removing a Magpie account leaves its CLI sign-in in place.
+
+## 0.6.0
+
+- 默认监测 Read、Glob、Grep 连续相同的调用和结果。两轮后提示换方法，四轮后本地暂停；可用 `loopLimit`、`loopTools` 调整。
+- 为本地和内嵌附件增加有容量限制的内存缓存。重复核对本地文件信息和权限，远程链接每次重新检查。
+- 复用未改动的消息、长度和用量估算，按需拼接完整历史。兼容读取 0.3–0.5 缓存；旧版无法读取共享历史前缀的新格式。
+- 临时网络故障时只重试只读查询和媒体下载。无法确认云端停止请求时不自动纠错。
+- 日志区分首个可见正文、已验证工具和排队耗时。离线压力测试扩展到 500 轮，包含四次重载。
+- Detect repeated read-only tool batches, cache local and inline media in memory and reuse unchanged history.
+- Read older caches and share long prefixes on disk. Older versions cannot read this new format.
+- Retry transient failures on read-only operations only. Suppress correction when a remote stop cannot be confirmed.
+- Measure first visible text and verified tool delivery separately. Check 500 simulated tool turns across four reloads.
+
+## 0.5.0
+
+- 并行工具结果按请求编号；检查代码工具路径中的异常转义、长度和数值范围。保留工具参数和 JSON 中的原始链接。
+- 结构化 JSON 里的工具示例按数据处理。生成文件在读入内存前检查单文件和整轮大小上限。
+- 使用 Magpie 的 `chat.headers` 会话 ID 区分对话，为排队的会话和子代理轮流分配空位。支持 `maxQueued` 和 `queueMs`。
+- 读取附件时可确认流已开启，发出可见正文后不再自动重试。取消等待模型列表的单个请求不影响其他调用方。
+- `stopOnCredits` 仍默认关闭。开启后串行执行并等待用量核实，已扣费或无法核实时暂停后续发送。
+- 新缓存共享历史消息，读取兼容 0.3 / 0.4；旧版无法读取新格式。增加 200 轮离线工具基准测试。
+- Label parallel tool results, validate path escapes and schema bounds, and preserve literal links in code and JSON.
+- Treat tool examples in structured JSON as data and check generated file sizes before loading them into memory.
+- Isolate host sessions, rotate waiting callers and bound the queue. Stop retrying after streaming visible text.
+- Optional credit checks hold queued turns and corrections until usage is known. Unknown usage pauses sending.
+- Share message records across snapshots, read older caches and add a 200-turn offline benchmark. Older releases cannot read the new cache.
+
+## 0.4.0
+
+- 工具调用按规范化参数去重，识别代码字符串中的结束标签，校验嵌套参数和额外字段。指定工具不可用时在本地报错。
+- 模型查询与附件准备可并行进行，流式工具调用在收到生成进度后先确认连接，完整校验后再返回参数。
+- 优化长文本分页，复用历史快照和工具定义。会话文件升级后，0.3 无法读取新格式。
+- 增加连续 70 轮工具测试、离线性能对比和 Magpie 宿主集成检查。
+- Deduplicate normalized tool arguments, parse literal closing tags in code and check nested schemas.
+- Overlap cold model discovery with attachment preparation. Acknowledge stream progress while keeping tool calls buffered for validation.
+- Reduce duplicate history storage and long-text pagination work. Older releases cannot read the upgraded session cache.
+- Add a 70-call scenario, offline benchmarks and a Magpie host integration check.
+
+## 0.3.0
+
+Based on [magpie-perplexity-cli 0.2.1](https://github.com/ly6656/magpie-perplexity-cli/tree/98e46fee9de6b59afebb46378835469a1c27508c). The provider ID remains `perplexity-cli`.
+
+- Windows 11 原生 CLI 自动检测，支持自定义安装目录、中文路径和空格。使用系统 curl，隐藏子进程窗口。
+- 取消或卸载时清理排队请求，按会话 ID 请求云端停止，重试删除占用中的临时目录。
+- 支持 Magpie 手动刷新模型及推理档位，按宿主提供的会话、项目和子代理标识区分续接记录。
+- 限流时按服务提示暂停，账号权限失效或积分耗尽时暂停后续发送。
+- Windows CLI discovery, custom install roots, hidden processes and system curl.
+- Targeted cancellation, queue cleanup on unload and retrying temporary directory removal.
+- Magpie catalog refresh and isolation of session snapshots by available host identifiers.
+- Pause on rate limits, access failures and exhausted credits, including queued work.

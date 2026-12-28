@@ -1,8 +1,7 @@
 {
-  "name": "magpie-perplexity-cli",
-  "version": "0.2.1",
-  "publishConfig": { "access": "public" },
-  "description": "Unofficial Magpie provider plugin that runs the official Perplexity CLI, with client-side tool calls",
+  "name": "magpie-perplexity-cli-plus",
+  "version": "0.8.0",
+  "description": "Unofficial Magpie provider for the Perplexity CLI, with native Windows support and client-side tools",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -12,17 +11,22 @@
     "cli.mjs",
     "guard.mjs",
     "media.mjs",
+    "platform.mjs",
+    "profiles.mjs",
     "prompt.mjs",
     "sessions.mjs",
+    "speeds.mjs",
     "toolcalls.mjs",
     "cli-config.toml",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "keywords": [
     "magpie",
     "magpie-plugin",
-    "perplexity"
+    "perplexity",
+    "windows"
   ],
   "license": "MIT",
   "contributors": [
@@ -34,13 +38,15 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "bench": "node scripts/bench.mjs",
+    "bench:tools": "node scripts/bench-tools.mjs"
   },
   "magpie": {
-    "name": "Perplexity CLI (unofficial)",
+    "name": "Perplexity CLI Plus (unofficial)",
     "summary": {
-      "zh": "非官方插件：通过官方 Perplexity CLI 调用云端模型，工具由客户端在本机执行。",
-      "en": "Unofficial Magpie provider plugin that runs the official Perplexity CLI, with client-side tool calls"
+      "zh": "非官方插件：支持 Windows 原生 Perplexity CLI、多账号登录、Fast / Ultrafast 和客户端工具。",
+      "en": "Unofficial Perplexity CLI provider with native Windows support, multiple accounts, Fast / Ultrafast and client-side tools"
     },
     "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%23334155'/%3E%3Cpath d='M34 44l22 20-22 20M68 86h28' fill='none' stroke='%23fff' stroke-width='9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E",
     "maxConcurrency": 2

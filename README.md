@@ -1,233 +1,383 @@
-# magpie-perplexity-cli
+# Magpie Perplexity CLI Plus
 
-[English](#english) · [中文](#中文)
+在 **Claude Code** 或 **Claude Desktop 的 Code 标签页**里，通过 [Magpie](https://usemagpie.ai/docs/zh/start) 使用你的 [Perplexity CLI](https://github.com/perplexityai/perplexity) 账号可用的模型。支持 Windows 11 原生运行、客户端工具调用、多账号轮换，以及按模型选择 Fast / Ultrafast。
+
+[安装](#安装) · [接入 Claude](#接入-claude) · [Fast 与 Ultrafast](#fast-与-ultrafast) · [多账号与轮换](#多账号与轮换) · [积分与隐私](#积分与隐私) · [设置](#设置) · [常见问题](#常见问题) · [开发与测试](#开发与测试) · [English](#english) · [更新记录](CHANGELOG.md)
+
+> [!IMPORTANT]
+> 这是基于 [ly6656/magpie-perplexity-cli](https://github.com/ly6656/magpie-perplexity-cli) 的非官方 MIT 分支，与 Perplexity 无隶属关系，未获其认可或支持。两个版本都注册 `perplexity-cli`，**请只启用一个**。
+>
+> 对话、代码、工具结果和附件会发往 Perplexity 云端，可能消耗套餐额度或付费积分。使用前请核对[服务条款](https://www.perplexity.ai/hub/legal/terms-of-service)和[可接受使用政策](https://www.perplexity.ai/hub/legal/aup)。本项目无法确认服务方是否允许这种用法，账号可能被限制或停用。
+
+## 安装
+
+准备好 Magpie、官方 `perplexity` 命令行工具，以及有权使用 Perplexity Computer 的账号。Magpie 管理插件运行所需的 Bun。Windows 11 可直接运行，无需安装 WSL、Docker 或 Node.js。远程附件下载使用系统的 `curl.exe`；macOS / Linux 使用 `/usr/bin/curl`。
+
+1. **准备插件目录。** 使用源码目录，或把 ZIP 解压到固定位置。找到同时包含 `package.json` 和 `index.mjs` 的那一层，例如 `D:\Apps\magpie-perplexity-cli-plus`。Magpie 会直接加载这里的文件，请保留整个目录。
+2. **安装 Perplexity CLI。** 已安装可跳过。按[官方安装说明](https://github.com/perplexityai/perplexity/blob/main/docs/getting-started/install-and-update.md)安装 `perplexity`；搜索 API 工具 `pplx` 无法提供本插件所需的 `computer` 命令。
+3. **添加插件。** 打开 **Magpie → 插件 → 添加插件**，填入第 1 步的目录绝对路径。如果已启用上游版本，先停用它。
+4. **登录。** 在 **供应商 → Perplexity CLI Plus (unofficial)** 选择登录方式。终端里已经登录过就选「使用本机 CLI 的登录」；首次使用可选「浏览器登录新账号」，在官方页面确认邮箱。无需把电脑连接为设备，也无需把令牌填进插件。
+5. **确认模型。** 在供应商页刷新模型，勾选要提供给客户端的模型。看到模型名称后即可[接入 Claude](#接入-claude)。此时还没有向模型发送对话。
+
+<details>
+<summary>可选：用 PowerShell 登录、查看账号可用模型或安装插件</summary>
+
+如果 `perplexity` 在 PATH 里，在 PowerShell 运行以下命令。第一行仅在尚未登录时需要。后两行只查询状态和模型目录。
+
+```powershell
+perplexity login --account-only
+perplexity account status
+perplexity computer models --efforts --json
+```
+
+如果 `magpie` 在 PATH 里，也可以在插件根目录运行以下命令完成添加和登录。已经在界面添加过的插件无需重复添加。
+
+```powershell
+magpie plugin add "$PWD"
+magpie plugin login perplexity-cli
+magpie provider models perplexity-cli
+```
+
+命令找不到时，可用 `&` 加可执行文件的完整路径。以下是示例，请按实际安装位置调整：
+
+```powershell
+& 'D:\Apps\perplexity\cli\current\perplexity.exe' account status
+& "$env:LOCALAPPDATA\Programs\magpie\magpie.com" provider models perplexity-cli
+```
+
+浏览器登录创建独立配置目录。要在终端查看同一账号，请先把该终端的 `PPLX_HOME` 指向对应目录，避免误查默认账号。
+
+</details>
+
+## 接入 Claude
+
+### Claude Code
+
+1. 打开 **Magpie → Agent → Claude Code**，在模型列表搜索 `perplexity-cli/`，选择刚才勾选的模型。首次使用建议先选普通速度。
+2. 重新启动 Claude Code，保持 Magpie 网关运行。需要验证对话时，可以在空目录发送「只回复 OK，不调用工具」。**这一步会发送真实请求，可能计费。**
+3. 要恢复原配置，在 Magpie 中断开 Claude Code，或执行 `magpie claude disconnect`，然后重新启动 Claude Code。
+
+也可在终端按模型 ID 选择。例如，只有当账号目录里包含 `pplx_asi_gpt_6_2_sol` 时，才使用下面第二行：
+
+```powershell
+magpie claude
+magpie claude perplexity-cli/pplx_asi_gpt_6_2_sol
+```
+
+### Claude Desktop
+
+在 **Magpie → Agent → Claude Desktop** 选择 **magpie**，完全退出并重新打开 Desktop，在 **Code** 标签页选择模型。以后在 Magpie 中新增或更改可用模型，也要重启 Desktop 才会重新读取列表。
+
+网关模式使用独立配置，原有对话可能暂时不可见。切回原登录方式并重启即可恢复。详见 [Magpie 的 Claude Desktop 指南](https://usemagpie.ai/docs/zh/claude-desktop)。
+
+## Fast 与 Ultrafast
+
+**普通速度是默认值。** 速度和推理强度可以分别设置。加速可能消耗更多额度或积分，实际档位由所选账号的 `perplexity computer models --efforts --json` 返回。`efforts` 是推理强度，`speeds` 是速度。
+
+### 在 Agent 页切换速度
+
+打开 **Agent → Claude Code** 或 **Claude Desktop** 的模型列表，选中支持加速的基础模型，或将鼠标移到该行，查看星标旁的闪电按钮。各 Agent 的速度设置相互独立。Claude Code 的 `/fast` 有[单独的可用性检查](https://code.claude.com/docs/en/fast-mode)，即使没有这个命令，也可以使用 Magpie 的速度设置。
+
+若要从终端切换，以下以支持两档加速的 GPT-6.2 Sol 为例，**按需执行一行**。Claude Desktop 把 `claude` 换成 `claude-desktop`。
+
+```powershell
+magpie claude fast perplexity-cli/pplx_asi_gpt_6_2_sol on     # Fast
+magpie claude fast perplexity-cli/pplx_asi_gpt_6_2_sol ultra  # Ultrafast
+magpie claude fast perplexity-cli/pplx_asi_gpt_6_2_sol off    # 普通速度
+```
+
+### 在供应商页显示独立的 Fast 模型
+
+供应商的勾选列表默认只列基础模型。想在这里直接看到 `GPT-6.2 Sol · Fast`、`GPT-6.2 Sol · Ultrafast` 这样的名称，请在[插件选项](#设置)中加入：
+
+```json
+{
+  "showSpeedModels": true
+}
+```
+
+保存后刷新供应商模型列表，勾选需要的条目，再到客户端或 Agent 页选择。**显示条目本身不会开启加速；选用带速度后缀的模型发送请求时才会使用该档位。** 要恢复普通速度，选择基础模型并关闭它的闪电开关。
+
+如果仍看不到加速条目，请核对当前账号的 `speeds`。空数组表示该模型没有可选档位。多个账号共享同一基础模型时，Magpie 的闪电按钮可能只反映列表中第一个账号的权限。可限定参与路由的账号，或使用独立的加速模型条目。
+
+## 多账号与轮换
+
+在 **供应商 → Perplexity CLI Plus** 逐个添加有权使用的账号。每个账号使用独立登录目录；重复登录同一邮箱会更新原来的绑定。在现有账号行重新登录时，需使用原邮箱。
+
+- **使用本机 CLI 的登录**：依次使用插件的 `pplxHome`、Magpie 进程可见的 `PPLX_HOME`、CLI 默认目录。已有的默认登录可以继续使用。
+- **浏览器登录新账号**：创建独立目录，通过官方 CLI 运行 `login --account-only --browser`。浏览器未打开时可以取消，改用终端登录后导入。
+- **导入已登录的 PPLX_HOME**：填写该账号的[本地配置目录](https://github.com/perplexityai/perplexity/blob/main/docs/getting-started/authentication.md#separate-profiles-with-pplx_home)绝对路径。插件会就地核对邮箱，无需复制登录文件。`bin` 指向程序，`PPLX_HOME` 指向登录资料。
+
+<a id="powershell-profile"></a>
+
+<details>
+<summary>PowerShell 示例：为第二个账号准备独立目录</summary>
+
+在新开的终端中执行，确认邮箱正确后，把最后一行输出的路径填入 Magpie 的导入窗口。关闭此终端即可结束本次环境变量设置。
+
+```powershell
+$env:PPLX_HOME = Join-Path $env:LOCALAPPDATA 'PerplexityProfiles\work'
+New-Item -ItemType Directory -Force -Path $env:PPLX_HOME | Out-Null
+perplexity login --account-only
+perplexity account status
+$env:PPLX_HOME
+```
+
+</details>
+
+在 [Magpie 路由设置](https://usemagpie.ai/docs/zh/start#routing)里勾选参与的账号，再选择策略：
+
+- **连续编程**：选「轮流」和「整个会话」，让同一段对话尽量留在原账号，新会话再轮换。
+- **每条用户消息重新选择**：选「轮流」和「一轮之内」，工具结果通常仍留在这一轮的账号。
+- **只用指定账号**：只勾选目标账号。需要限制数据流向时，再选「严格」并关闭其他备用路由。
+- **按用量选择**：可选「用量少的优先」等策略。插件默认上报套餐已用百分比，读不到时不会补零。达到 100% 时，即使还有付费积分，Magpie 也可能将套餐视为用尽。设置 `routeByUsage: false` 可改为仅展示。积分余额始终只用于展示。
+
+> [!WARNING]
+> 「整个会话」允许原账号不可用时切换账号。新账号可能收到客户端提供的历史、代码、工具结果和附件。云端会话 ID 按账号隔离，插件不会自行换号重发失败的请求。工作和私人数据请分开处理。
+
+## 积分与隐私
+
+**积分保护默认关闭。** 将 `stopOnCredits` 设为 `true` 后，每个账号一次只运行一轮。已完成的回答会正常返回；插件默认等待 5 秒再核实该会话的积分消耗。在此期间，同一账号的新请求、排队请求和自动纠错都会等待。
+
+- `credits_spent`：检测到会话已消耗积分。`credits_unverified`：用量无法核实。两种情况都会暂停该账号后续发送。先核对用量，确认可继续后再重载插件。
+- 账单可能延迟，**无法拦住第一笔扣费，也无法保证零消耗**。切换速度、模型或账号可能需要另开云端会话并重发客户端提供的历史。自动纠错也可能产生额外用量。
+- 插件在排队结束后、发送前用 `account status` 核对邮箱，自动纠错和积分核实也会检查。检查与发送是独立命令，任务运行期间请勿在终端切换该目录的账号。
+
+**哪些数据会离开电脑？** 提示词、历史、工具定义、工具结果和附件会发往 Perplexity。长文本可能作为附件上传。客户端仍负责审批和执行本地工具。请保留必要的权限确认，避免发送密钥、登录资料或未经授权的项目内容。
+
+**哪些数据会留在电脑？**
+
+- Magpie 保存邮箱、可获取的套餐名称和额外账号的配置路径。CLI 自行管理凭据。浏览器登录目录默认位于 `%LOCALAPPDATA%\magpie-perplexity-cli-plus-profiles`，请限制访问权限。
+- 缓存默认位于 `%LOCALAPPDATA%\magpie-perplexity-cli-plus`。设置 `XDG_CACHE_HOME` 时优先使用其同名子目录。`models.json.<摘要>` 保存基础模型目录；`sessions.store` 和额外账号的 `sessions.store.<摘要>` 包含对话正文和工具结果，**压缩存储，未加密**。
+- `sessionStore: false` 关闭后续会话快照的磁盘读写。清除旧快照时先停用插件，再删除对应的 `sessions.store` 和 `sessions.store.<摘要>` 文件。此操作不影响云端记录。请勿误删登录目录。
+- 从 Magpie 移除账号不会注销 CLI。若还要注销，请在独立终端中将 `PPLX_HOME` 指向该账号目录，用 `perplexity account status` 核对邮箱，再执行 `perplexity logout --account-only`。重新登录后旧目录也可能保留。
+
+## 设置
+
+以下是一个可选配置示例：显示独立加速模型、启用积分检查、仅在内存中保存会话。**这三项均与默认设置不同**，请按需合并到已有选项。
+
+```json
+{
+  "showSpeedModels": true,
+  "stopOnCredits": true,
+  "sessionStore": false
+}
+```
+
+### 在 Windows 中修改插件选项
+
+在**已导入 Magpie 的插件根目录**打开 PowerShell。先读出现有选项；如果 Magpie 装在其他位置，请调整第一行路径。
+
+```powershell
+$Magpie = "$env:LOCALAPPDATA\Programs\magpie\magpie.com"
+$env:MPC_PLUGIN = $PWD.Path
+& $Magpie plugin options "$env:MPC_PLUGIN"
+```
+
+如果输出 `No options set.`，且只想显示独立加速模型，在**同一窗口**执行下面这行。`--%` 让 Windows PowerShell 原样传递后面的命令参数，`%MPC_PLUGIN%` 会展开为上一步的目录。
+
+```powershell
+& $Magpie --% plugin options "%MPC_PLUGIN%" "{\"showSpeedModels\":true}"
+```
+
+**设置命令会写入整组选项。** 如果已有 `bin` 等设置，先把需要保留的字段合并到 JSON，再写入。修改前等当前任务结束，保存后刷新供应商的模型列表。若列表未更新，在插件页关闭再开启插件。
+
+### 选项速查
+
+- `bin`：Windows 自动查找 `perplexity.exe`。自定义安装可填根目录，如 `"D:/Apps/perplexity"`，也可填完整文件路径。其他平台默认 `~/.local/bin/perplexity`。
+- `pplxHome`：默认账号的 CLI 配置目录。未设置时使用 `PPLX_HOME` 或 CLI 默认目录。`profilesDir` 指定新建浏览器登录目录的本地绝对路径，已有绑定保持原路径。
+- `showSpeedModels`：默认 `false`。开启后，账号支持的 Fast 和 Ultrafast 会额外列为可选模型。
+- `routeByUsage`：默认 `true`，允许 Magpie 按套餐已用百分比路由。`stopOnCredits` 默认 `false`，开启后的行为见[积分与隐私](#积分与隐私)。
+- `maxConcurrent`：默认 `2`，所有账号共享的对话并发上限。`maxQueued` 默认 `64`，设为 `0` 时忙碌就立即拒绝。Magpie 还可能有自己的排队限制。
+- `queueMs`：默认 `120000`，等待插件空位的最长时间。`timeoutMs` 默认 `600000`，单次 CLI 对话的超时时间。两者单位均为毫秒。
+- `loopTools`：默认 `["Read","Glob","Grep"]`，工具名区分大小写。`loopLimit` 默认 `4`，可设为 `3`–`100`；`0` 同时关闭提醒和暂停。
+- `contextChars`：默认 `2000000` 字符，按每 2 个字符约 1 token 向 Magpie 报告。它限制插件接受的输入量，模型自身的窗口和实际可读长度另有限制。
+- `mediaCacheMB`：默认 `32` MiB，范围 `0`–`256`。`0` 关闭内存附件缓存。
+- `sessionStore`、`modelCache`：可指定对应缓存文件的基础路径，分别设为 `false` 可关闭对应磁盘缓存。额外账号的会话文件和所有账号的模型文件会追加摘要后缀。
+- `runLog`：默认关闭。填写本地日志文件的绝对路径可记录模型、速度、耗时、缓存命中和错误类型等诊断信息。分享前请检查并脱敏。
+
+## 常见问题
+
+### 终端能用，Magpie 却提示 `cli_missing`？
+
+Windows 默认依次查找 `%LOCALAPPDATA%\perplexity\cli\current`、`%USERPROFILE%\.local\bin`、进程 PATH 和当前用户保存的 PATH。自定义安装可以直接指定 `bin`，例如 `{"bin":"D:/Apps/perplexity"}` 对应 `D:\Apps\perplexity\cli\current\perplexity.exe`。插件不会修改系统 PATH。
+
+### 提示未登录、`profile_mismatch` 或没有模型？
+
+在运行 Magpie 的同一系统用户、同一 `PPLX_HOME` 下检查 `perplexity account status` 和 `perplexity computer models --efforts --json`。确认邮箱、账号权限和代理设置，再到 Magpie 重新登录或刷新模型。环境变量必须对 Magpie 进程可见。
+
+### 基础模型能用，但 Fast 消失或报错？
+
+磁盘缓存只保留基础模型。恢复联网后刷新目录，再按[显示独立模型](#在供应商页显示独立的-fast-模型)操作。`unsupported_service_tier` 表示当前账号没有该档位或档位已变化；`invalid_service_tier` 表示参数无效或互相冲突。选择基础模型并关闭闪电开关可恢复普通速度。
+
+### 工具调用或长文本处理为什么暂停了？
+
+- `tool_loop`：被监测的工具连续多轮调用参数和结果都相同。补充一条新指令说明下一步即可。
+- `context_length_exceeded`：输入过长，请压缩历史或缩短系统提示。
+- `context_not_read`：长文本读取校验失败，请拆成较小的文件或分段提问。
+
+### 出现 `busy` 或 `rate_limited`？
+
+`busy` 表示等待队列已满或等待超时，可减少并行子任务。`rate_limited` 表示账号限流，插件按 `retry_after` 暂停该账号的新请求和排队请求，缺省 60 秒。响应尚未开始时返回 HTTP 429 和 `Retry-After`。插件不会自动重发被限流的对话。
+
+### 取消、超时或收到 `stop_unconfirmed` 后能立即重试吗？
+
+先核实云端会话状态。Windows 上插件只终止自己启动的 CLI 进程，有会话 ID 时会请求云端停止。断网、尚未收到 ID 或宿主被强制关闭时，云端可能继续运行，立即重试可能重复计费。
+
+### 如何升级或回退？
+
+等任务结束，保留已导入的文件夹路径，更新文件后在插件页关闭再开启，刷新模型。v0.8 可读取 v0.3–v0.7 的会话缓存。v0.6 之前的版本无法读取较长会话的共享前缀格式；来回切换版本时可分别指定 `sessionStore`。**回退到 v0.7 之前，请先在 Magpie 移除额外账号**，旧版只使用默认 CLI 登录。
+
+## 工作原理与限制
+
+```text
+Claude Code / Claude Desktop
+    → Magpie 网关（协议转换、模型选择、账号路由）
+    → perplexity-cli 插件（校验请求、匹配会话、处理工具调用）
+    → 本机 Perplexity CLI → Perplexity 云端
+```
+
+插件向 Magpie 提供 `GET /v1/models` 和 `POST /v1/chat/completions`。新会话在空临时目录中运行 `perplexity computer exec --device cloud --no-project --incognito --on-interaction fail`。每轮使用独立 CLI 进程，匹配到会话时通过 `--resume` 续接。插件使用自己的 [CLI 配置](cli-config.toml)，不改写用户的 `config.toml`。
+
+<details>
+<summary>模型、速度和会话续接</summary>
+
+- `service_tier: "priority"` 或 `speed: "fast"` 对应 Fast；`service_tier: "ultrafast"` 对应 Ultrafast。目标 ID 取自账号目录。`reasoning_effort` 或 `reasoning.effort` 独立选择推理强度，不支持的强度回到模型默认值。
+- 加速请求最多复用 5 分钟内在线查询的目录。账号没有该档位、请求参数冲突或排队期间目标发生变化时，插件在发送提示词前拒绝请求。自动纠错沿用原档位。
+- 会话匹配考虑账号、模型、速度、目标 ID、推理强度、历史和可用的 Magpie 标识，包括会话、调用方、工作目录和子代理。匹配后只发送新增内容和改动；无法确认时新开会话。标识组合以摘要保存，对话正文仍保留在快照中。
+- 每个会话存储最多保留 64 份快照，一小时内可续接。过期内容可能留在磁盘上直到下次写入。Windows 继承目录访问权限，Unix 使用文件权限 `600`。
+
+</details>
+
+<details>
+<summary>工具调用、流式输出和协议兼容性</summary>
+
+- 客户端工具定义写入提示词。模型通过 `<tool_call>` 文本块提出请求，插件将其转换成标准 `tool_calls`。工具是否执行由客户端决定。模型对协议的遵循程度会影响可靠性。
+- 同一回复中，工具名和规范化参数相同的调用只交付一次。对象键顺序不影响去重，数组顺序和字符串内容保留。并行工具结果按 ID 匹配并保留原调用顺序。插件校验常见类型、必填项、长度、数值范围、`enum`、`const` 和简单对象的 `additionalProperties`，复杂规则和工具权限仍由客户端校验。
+- 默认监测的工具连续两轮参数及结果均相同时，下一轮会提示模型换方法。达到 `loopLimit` 后，插件在调用 CLI 前返回 HTTP 400 `tool_loop`。新用户指令、参数或结果变化、结果不齐都会打断计数。请谨慎监测需要正常重复的轮询和写入工具。
+- 普通文本随 CLI 输出转发。有工具、附件读取校验或结构化 JSON 时，插件可先发送空的 `assistant` 进度事件，整批校验后再交付内容。流开始后的错误通过流内事件报告。特定格式错误最多自动纠正一次；已发送可见正文后停止自动纠错。
+- 支持 `stop`、`response_format`（`json_object` 和 `json_schema`）、`parallel_tool_calls` 和 `stream_options.include_usage`。`max_tokens` / `max_completion_tokens` 作为生成指导。CLI 无法控制 `temperature`、`top_p`、`logprobs`、`seed`、各类 penalty 和 `n > 1`，这些参数会被忽略。`usage` 中的 token 数是估算值。
+- 启用工具时，正文中的完整工具调用示例可能触发调用或报错。反引号中的单个标签按文字处理；指定 JSON 输出时，完整 JSON 中的标签按数据处理。
+- 云端自带工具无法彻底关闭。插件检查 CLI 事件，允许只读附件处理、引用、上下文压缩和媒体生成相关操作。检测到设备调用、命令执行等异常事件时会尝试停止并丢弃结果。收到事件时，云端动作可能已经发生。
+
+</details>
+
+<details>
+<summary>长文本、附件与上游实测数据</summary>
+
+- 输入超过约 36,000 字符时，插件会将部分内容转成一个文本附件，拆分长行并标明读取页码。文件包含至少 12 个随机校验码，每页末尾都有校验码。模型需在 `READ:` 行返回它们。缺失时最多重试一次；通过检查也无法保证模型记住每个细节。
+- 用户消息支持图片、PDF、音频和视频，来源可为 `data:`、`http(s):` 或 `file:` URL。每次最多 24 个媒体文件，每个最大 20 MiB，数量超限时优先保留最新内容。读取失败或超限会在正文中标明。续接时已上传的相同内容可复用。
+- 远程内容由本机下载，每次检查地址和重定向，拒绝直接指向本机或局域网的地址。代理自行解析域名时，插件无法识别代理把公网域名解析到内网的情况。`file:` 仅接受经过内容检查的普通媒体文件。
+- 内存附件缓存按可用的会话范围复用本地和内嵌附件，最多 64 项，下次访问时淘汰闲置 5 分钟的内容。每次检查本地文件信息和读取权限；若文件可能在元数据不变时被改写，可设 `mediaCacheMB: 0`。远程 URL 不跨轮缓存。
+- 云端生成的文件在轮次结束时取回。单文件上限 8 MiB，整轮合计 12 MiB。图片用 data URL 嵌入 Markdown，其他文件以下载链接返回，超限时列出文件名和大小。普通正文中的 `pplx://` 内部链接会被移除，工具参数和结构化 JSON 中的链接会保留。
+- [上游项目的测试记录](https://github.com/ly6656/magpie-perplexity-cli/tree/98e46fee9de6b59afebb46378835469a1c27508c)使用 Apple 芯片 Mac 和 CLI 2026.12.23。Opus 5.6 在 medium 强度下处理 110 万英文字符耗时 34、36 秒，110 万密集中文字符耗时 97 秒，约 451 万中英混合字符耗时 281 秒。每项仅一两次。上游还记录了早期 Gemini Helium 的 300 万字符测试；Sonnet 5.6 未按相同分页方式验证。可自行调整 `contextChars`，请勿把这些样本当作当前账号的速度或可用窗口保证。
+
+</details>
+
+<details>
+<summary>排队、网络重试与诊断日志</summary>
+
+- 插件在等待中的会话和子代理之间轮流分配空位，同一队列按进入顺序处理。积分保护和限流冷却按邮箱隔离，仅对当前插件实例生效。
+- 临时连接故障时，登录状态、模型目录、用量查询和媒体下载可在原超时范围内重试一次。限流或认证失败不会触发重试。网络异常时插件不会自动重发模型对话。
+- `runLog` 每行记录一个 JSON 对象。`model`、`serviceTier`、`effort` 和 `resumed` 分别表示目标模型、速度、推理强度和是否续接。`prepareMs`、`queueMs`、`accountCheckMs` 分别记录准备、等待空位和核对账号的耗时；`firstMs` 记录 CLI 首次回答事件的耗时。
+- `firstVisibleMs`、`toolReadyMs`、`totalMs` 从插件收到对话请求算起，分别记录首次可见正文、工具参数校验完成并交付、请求结束的时间，包含纠错。空进度事件不计入可见正文，耗时不含客户端渲染和工具执行。
+- `historyHits`、`mediaHits`、`mediaRetries`、`repeats`、`toolCount` 记录历史复用、附件命中、下载重试、连续相同轮数和工具数。`delivery` 记录最终结果或 `retry`，本地拒绝记为 `attempt: 0`。
+
+</details>
+
+## 开发与测试
+
+使用完整源码目录。安装 ZIP 只包含运行文件和文档。以下命令使用模拟 CLI 和本机回环服务，无需真实登录或模型积分。Node.js 需 22 或更新版本，也可使用 Bun。
+
+```powershell
+node --test
+bun test ./plugin.test.mjs --timeout 20000
+node scripts/bench-tools.mjs
+node scripts/bench.mjs
+npm.cmd pack --dry-run
+```
+
+`bench-tools.mjs [插件目录] [轮数]` 默认模拟 500 轮 `Read` 调用，中途重载 4 次，检查会话续接、参数、调用 ID 和增量提示。`bench.mjs [插件目录]` 测量本地工具解析、附件准备和带磁盘缓存的模拟对话。要检查已安装的 Magpie 宿主，运行 `node scripts/host-check.mjs <magpie-bun路径> <host.js路径> [插件目录]`。
+
+v0.8.0 在 Windows 上通过 Node 和 Magpie Bun 各 164 项测试。使用真实 Claude Code、隔离的 Magpie 网关和模拟 CLI 验证了普通、Fast、Ultrafast 三档选择。未据此验证实际云端加速幅度、积分倍率或 Claude Desktop 端到端表现。
 
 ## English
 
-> **Unofficial.** This project is not affiliated with, endorsed by or supported by Perplexity. "Perplexity" is used only to name the software this plugin runs.
->
-> **Check the terms yourself before using it.** Perplexity's [Acceptable Use Policy](https://www.perplexity.ai/hub/legal/aup) and [Terms of Service](https://www.perplexity.ai/hub/legal/terms-of-service) restrict, among other things, products similar to or substituting for its services, and any use the terms don't expressly permit. Whether this plugin is allowed is not settled here. Your account could be limited or suspended, and you carry that risk.
+**Magpie Perplexity CLI Plus** connects Claude Code and the Code tab in Claude Desktop to the models available through your official Perplexity CLI account. This unofficial MIT fork of [ly6656/magpie-perplexity-cli](https://github.com/ly6656/magpie-perplexity-cli) runs natively on Windows 11. Both plugins register `perplexity-cli`. Enable only one at a time.
 
-A [Magpie](#requirements) provider plugin that runs the official [Perplexity CLI](https://github.com/perplexityai/perplexity) and serves its models as `perplexity-cli/<model>` on Magpie's OpenAI-compatible Chat Completions endpoint.
-
-### How it works
-
-- Each request starts `perplexity computer exec` with `--device cloud --incognito --on-interaction fail`, in an empty temporary folder that is removed afterwards.
-- Tool definitions and history are written into the prompt. The model asks for a tool with a `<tool_call>` text block, and the plugin turns that into standard `tool_calls`. Your client decides whether to run it. The plugin never runs model-written commands.
-- Later turns and tool results continue the same cloud session with only the new messages. Small edits to the system prompt or the tool definitions are sent along as changes. Edits to earlier messages are too, when a tool call ID made by this plugin proves it is the same conversation. The model is also told when the client withdrew its last user message, when turns were answered elsewhere, and when part of its last reply never reached the client. If the conversation can't be matched with confidence, or too much changed, a new session gets everything again. Sessions are remembered for up to an hour, 64 at most, compressed into a mode-600 `sessions.store` under the cache directory, so a plugin reload doesn't lose the thread. That file holds conversation text; delete it to forget everything.
-- Images in user messages (`image_url` with a `data:`, `http(s):` or `file:` URL) are decoded into attachments, which the cloud takes in as real vision input — pixels, not a file path. The same image keeps one content-hashed name and isn't uploaded again in a resumed session; at most 24 media files a request (the newest are kept), 20 MB each. One that is unreadable, too large or over the limit is announced in the text instead of being dropped.
-- Files the cloud generates (images, videos, audio) come back at turn end: images are embedded as inline data URLs the client renders in place, other files become download links — at most 8 MB a file and 12 MB a turn; a larger one is named in the answer with its size. Internal `pplx://` links are stripped from answers.
-- Input over about 36,000 characters goes into one text attachment, because the CLI takes at most 30 per message. The cloud reads it with its own file tool, no shell involved. That tool has a size limit per read and cuts lines after 2,000 characters, so the prompt lists the exact pages to read and overlong lines are split and marked. Up to about 1.28M characters of English or 320K of dense Chinese are read in one parallel step, longer input in several. At least twelve random check codes are planted through the file, one at the end of every page; the answer must begin with a `READ:` line echoing them all. A missing code costs one retry, then the reply is refused. The codes prove that every page was read, not that every detail was remembered: during a stepped read the cloud compacts its own memory.
-- The plugin doesn't read the CLI's sign-in files. The CLI handles its own sign-in.
-
-### Requirements
-
-- Magpie
-- The official Perplexity CLI, and an account with access to it
-- macOS. Linux may work but hasn't been tested. Windows isn't supported.
+> [!IMPORTANT]
+> This project is independent of Perplexity and has no endorsement or support from it. Review the [Terms of Service](https://www.perplexity.ai/hub/legal/terms-of-service) and [Acceptable Use Policy](https://www.perplexity.ai/hub/legal/aup) before use. The project cannot confirm whether this use is permitted. Your account could be limited or suspended. Prompts, history, tool definitions, results and attachments go to Perplexity. Requests may consume included usage or paid credits.
 
 ### Install
 
-1. Install the CLI as its [official guide](https://github.com/perplexityai/perplexity/blob/main/docs/getting-started/install-and-update.md) describes:
+1. Install [Magpie](https://usemagpie.ai/docs/start) and the [official Perplexity CLI](https://github.com/perplexityai/perplexity/blob/main/docs/getting-started/install-and-update.md). You need access to Perplexity Computer. The `pplx` Search API tool lacks the required commands. Magpie manages Bun. Remote attachments use Windows `curl.exe` or `/usr/bin/curl` on macOS/Linux.
+2. Extract the ZIP or use the source checkout. Open **Magpie → Plugins → Add plugin** and enter the absolute path of the folder containing both `package.json` and `index.mjs`. Keep that folder in place.
+3. In **Providers → Perplexity CLI Plus**, use your existing CLI sign-in or sign in with a browser. To sign in from the terminal without connecting a device, run `perplexity login --account-only`. Check the active profile with `perplexity account status`.
+4. Refresh the provider's models and select the ones you want to expose. In **Agents → Claude Code**, select a `perplexity-cli/<model-id>` model and restart Claude Code. To restore the previous settings, run `magpie claude disconnect`.
+5. For **Claude Desktop**, select **Agents → Claude Desktop → magpie**, fully quit Desktop, then reopen it and choose a model under **Code**. Restart Desktop after changing the model list. Gateway mode has a separate profile; switching back restores the previous view. See [Magpie’s Desktop guide](https://usemagpie.ai/docs/claude-desktop).
 
-   ```sh
-   curl -fsSL https://releases.perplexity.ai/install.sh | sh
-   ```
+If both commands are on PATH, you can add the plugin and inspect the catalog from the plugin root:
 
-2. Sign in to your account only. This doesn't connect your computer as a device, and this plugin doesn't need that:
+```sh
+magpie plugin add "$PWD"
+magpie plugin login perplexity-cli
+magpie provider models perplexity-cli
+perplexity computer models --efforts --json
+```
 
-   ```sh
-   perplexity login --account-only
-   perplexity account status
-   ```
+### Fast and Ultrafast
 
-3. Add the plugin in Magpie and sign in to it:
+Normal speed is the default. Higher speeds may cost more. In the **Agent** model picker, hover over or select a supported base model and use the lightning button beside the star. Each agent has its own setting. Claude Code's `/fast` has [separate availability checks](https://code.claude.com/docs/en/fast-mode). The Magpie control works independently.
 
-   ```sh
-   magpie plugin add github:ly6656/magpie-perplexity-cli
-   magpie plugin login perplexity-cli
-   ```
+To list separate `· Fast` and `· Ultrafast` entries in **Providers**, add `"showSpeedModels": true` to the plugin options, refresh the catalog, enable the entries you need, then select one in the client. Displaying them alone does not activate acceleration. To return to normal, choose the base model and turn off its lightning button.
 
-   发布到 npm 后，也会出现在 Magpie 的插件搜索里，可直接点「安装」或用 `magpie plugin add magpie-perplexity-cli`。
+For the command line, use `magpie claude fast perplexity-cli/<model-id> on`, `ultra` or `off`. Replace `claude` with `claude-desktop` for Desktop. The plugin maps `service_tier: "priority"` or `speed: "fast"` to Fast and `service_tier: "ultrafast"` to Ultrafast. Reasoning effort is independent. The target ID comes from that account's `speeds` array. Accelerated turns reuse a live catalog for up to five minutes. A disk snapshot alone cannot enable acceleration. Conflicting or unsupported tiers are rejected before sending the prompt.
 
-   Once published to npm, it also appears in Magpie's Plugins search and installs with `magpie plugin add magpie-perplexity-cli`.
+### Multiple accounts
 
-   Or from a local copy: `magpie plugin add /path/to/magpie-perplexity-cli`. If your CLI login lives in a custom `PPLX_HOME`, set it as a plugin option: `magpie plugin options github:ly6656/magpie-perplexity-cli '{"pplxHome":"/path/to/profile"}'`.
+Add each authorized account under **Providers → Perplexity CLI Plus**. The default account uses `pplxHome`, then `PPLX_HOME`, then the CLI default. Browser sign-in creates a separate profile with `login --account-only --browser`. To import an existing login, give the absolute path of its local [PPLX_HOME directory](https://github.com/perplexityai/perplexity/blob/main/docs/getting-started/authentication.md#separate-profiles-with-pplx_home). See the [PowerShell example](#powershell-profile).
+
+Repeat sign-ins update the binding for that email. Magpie keeps the email, plan when available and additional profile paths. The plugin verifies the email after queueing and before each send, including corrections. Keep the profile unchanged while it is in use.
+
+For continuous coding, select rotation with **session** affinity in [Magpie routing](https://usemagpie.ai/docs/zh/start#routing). **Turn** affinity can select another account for each user message. For private work, select one account, use **strict** affinity and disable fallback routes. A new account can receive client-supplied history, code, tool results and attachments. Cloud thread IDs stay with their original profile.
 
 ### Settings
 
-| Plugin option | Environment variable | Default |
-|---|---|---|
-| `bin` | | `~/.local/bin/perplexity` by default; set `bin` to override |
-| `pplxHome` | `PPLX_HOME` | the CLI's own default (`~/.perplexity`) |
-| `maxConcurrent` | | `2` |
-| `timeoutMs` | | `600000` |
-| `stopOnCredits` | | `false`. When `true`, sending stops after a session is seen to cost credits. The check follows the answer, so the first charge isn't prevented. |
-| `sessionStore` | | `$XDG_CACHE_HOME/magpie-perplexity-cli/sessions.store` or `~/.cache/...`: gzipped conversation snapshots used for resuming, mode 600. |
-| `contextChars` | | `2000000` by default: 1M context at 2 chars/token. Raise to `3000000` or `4500000` to opt into the measured ceilings below. |
+Read the current options with `magpie plugin options <plugin-path>`. Supply the complete merged JSON object to set them. For Windows PowerShell, see the [quoting example](#在-windows-中修改插件选项). Refresh the catalog after changes.
 
-`magpie plugin options <plugin> '<json>'` sets plugin options. Environment variables must be visible to the Magpie app, not only to your shell. Requests use your Perplexity account's usage and credits.
+- `bin`: Windows checks the configured executable or installation root, `%LOCALAPPDATA%\perplexity\cli\current`, `%USERPROFILE%\.local\bin`, the process PATH and the saved user PATH. For example, `"D:/Apps/perplexity"` selects `D:\Apps\perplexity\cli\current\perplexity.exe`. Other platforms default to `~/.local/bin/perplexity`.
+- `pplxHome` selects the default login; `profilesDir` sets the root for new browser profiles. `showSpeedModels` defaults to `false`.
+- `routeByUsage` defaults to `true`. Magpie can use the included usage percentage for routing. At 100%, it may consider that plan exhausted even with paid credits left. Set this option to `false` for display only. The credit balance is informational.
+- `stopOnCredits` defaults to `false`. When enabled, sends are serialized per account. Completed answers return immediately. By default, the plugin waits five seconds before checking session usage. Queued turns and corrections wait. A charge (`credits_spent`) or unknown result (`credits_unverified`) pauses that account until you check usage and reload. **This cannot prevent the first charge or guarantee free usage.**
+- `maxConcurrent` defaults to `2` across accounts; `maxQueued` to `64` (`0` rejects when busy). `queueMs` defaults to `120000` and `timeoutMs` to `600000`. Waiting sessions and subagents take turns. Cooldowns and credit protection are per email within the plugin instance.
+- `loopTools` defaults to `["Read","Glob","Grep"]`. After two identical completed rounds the model is prompted to change approach. `loopLimit` defaults to `4` and accepts `3`–`100` or `0` to disable detection. A `tool_loop` response means the request stopped locally. Send a new instruction to continue.
+- `contextChars` defaults to `2000000`. The advertised context estimate assumes two characters per token. `mediaCacheMB` defaults to `32` MiB (`0`–`256`). Use `0` to disable attachment reuse.
+- `sessionStore` and `modelCache` accept file paths or `false` to disable their respective disk caches. `runLog` is off by default. An absolute path enables JSON Lines diagnostics including `model`, `serviceTier`, `accountCheckMs`, `queueMs`, `firstVisibleMs`, `toolReadyMs`, `totalMs` and cache counters.
 
-### Models
+### Local data and upgrades
 
-The list comes from `perplexity computer models`, so it depends on your account. The test account (December 2026) returned GPT-6.3 Astra, GPT-6.2 Sol, Gemini 4 Neon, Gemini Helium, Claude Fable 5.2, Claude Opus 5.5, Claude Opus 5.6, Claude Sonnet 5.6, Computer-1, GLM 5.3, Kimi K3, Grok 4.7, DeepSeek V4.1 Flash 1214 and Amazon Ergo 1.0. Only Opus 5.6 and Sonnet 5.6 have been tested with this plugin.
+Browser profiles contain CLI credentials. They live in `%LOCALAPPDATA%\magpie-perplexity-cli-plus-profiles` on Windows or under `$XDG_DATA_HOME` (default `~/.local/share`) on Unix. Removing a Magpie account leaves its CLI sign-in intact. To sign out, set `PPLX_HOME` to the correct profile, verify the email with `perplexity account status`, then run `perplexity logout --account-only`.
 
-### Tested limits
+The cache is `magpie-perplexity-cli-plus` under `XDG_CACHE_HOME` when set, otherwise `%LOCALAPPDATA%` on Windows or `~/.cache` on Unix. `sessions.store` and additional `sessions.store.<hash>` files contain compressed, **unencrypted** conversation text and tool results. Up to 64 snapshots per store are eligible for reuse for one hour. Older data can remain until the next write. Disable the plugin before deleting those files. Model catalogs use `models.json.<hash>`.
 
-CLI 2026.12.23, macOS on Apple silicon, December 2026. Input was made-up text with planted random codes to find.
+Update the existing folder between tasks, toggle the plugin off and on, then refresh models. Version 0.8 reads session stores from 0.3–0.7. Versions before 0.6 cannot read the shared-prefix format used by longer sessions. Remove additional accounts before downgrading to a version earlier than 0.7.
 
-| Model | Limit in characters | What was tested |
-|---|---|---|
-| Claude Opus 5.6 | 4,500,000 | 4.51M characters of mixed Chinese and English: all check codes at the first try, 7 of 7 planted facts, 281 seconds (one run) |
-| Claude Sonnet 5.6 | 3,000,000 | Not tested with the current paging |
-| All others | 3,000,000 | Gemini Helium passed 3M with an earlier version; not repeated with the current paging |
+### How it works and known limits
 
-First-turn times for Opus 5.6 at medium effort, one or two runs each:
-
-| Input | Time |
-|---|---|
-| English, 1.1M characters | 34 and 36 s |
-| Code, JSON and Chinese mixed, 393K characters, 30 tools | 24 s |
-| Dense Chinese, 1.1M characters | 97 s |
-| Dense Chinese, 1.97M characters | 148 s |
-| English and Chinese mixed, 4.51M characters | 281 s |
-
-Later turns that continue the session usually take a few seconds. When the cloud compacts a long session first, such a turn took 33-35 seconds.
-
-The default is 1M context (2,000,000 characters); the measured higher ceilings in the table are opt-in via `contextChars`. These are the plugin's limits, not the models' context windows. Longer input is refused with `context_length_exceeded`; nothing is cut. Finding codes doesn't prove that every instruction in a long text is followed.
-
-Tool calls: 10 of 10 varied single-turn requests gave the expected call (5 per model). That is a small sample.
-
-### Known limits
-
-- Tool calling is a text protocol, not a native feature. A damaged call is corrected once and then reported as an error.
-- The cloud's own tools can't be switched off, so shell and command execution are banned outright — attachments are read natively and never need it. Only the read-only ingest tools (`read`/`grep`/`glob`/`cite`), the cloud's own memory compaction and, when the user asks for media, the generation pipeline pass. Anything else is stopped when its event is seen, the output discarded, retried once, then failed. A cloud action may already have happened by then.
-- **Your prompts, tool definitions, tool results and history go to Perplexity. Long content is uploaded as attachments.** Don't send secrets.
-- With tools, the reply is held until it has been checked, even when streaming. Without tools, the plugin passes text on as the CLI prints it, but the CLI usually prints the whole answer at once.
-- Images, PDFs, audio and video in user messages become attachments: images arrive as real vision, documents and media through the cloud's own ingestion. `data:`, `http(s):` and `file:` URLs are supported.
-- Remote images are downloaded by your computer. Addresses on this computer or the local network are refused, redirects included. Behind a proxy, the proxy resolves names, so a public name it resolves to a private address can't be detected. `file:` accepts only regular files whose content is media.
-- A complete example of a `<tool_call>` block in an answer is treated as a call or an error while tools are on. A bare tag in backticks is plain text.
-- `stop` sequences, `max_tokens`/`max_completion_tokens` (as guidance), `response_format` (`json_object` and `json_schema`, validated with one correction), `parallel_tool_calls` and `stream_options.include_usage` are honored. Identical tool calls are deduplicated, arguments are validated against the tool's JSON schema with lenient coercion of quoted primitives. `temperature`, `top_p`, `logprobs`, `seed`, penalties and `n>1` are accepted and ignored: the CLI offers no control over them.
-- Text output only in the API sense: generated media arrive embedded in the markdown, not as separate binary parts.
-- Token counts in `usage` are estimates. The CLI reports none.
+- Magpie translates client protocols to Chat Completions. Each turn starts `perplexity computer exec` in a temporary folder. New sessions use `--device cloud --no-project --incognito --on-interaction fail`. Matching conversations use `--resume` with incremental changes. Switching account, model, speed or effort can open a new thread and resend history.
+- The model requests client tools through `<tool_call>` text blocks. The plugin validates, deduplicates and converts them to `tool_calls`. The client controls execution and permissions. Complex schemas still need client validation. Full call examples in prose may trigger a call or an error. Tags in a complete structured JSON reply remain data.
+- Plain text streams as it arrives. Tool calls, verified attachments and JSON may start with an empty progress event while the plugin validates the response. A malformed result may trigger one correction before visible output. The plugin checks cloud tool events and tries to stop disallowed commands or device use. A cloud action may already have happened when its event arrives.
+- `stop`, `response_format`, `parallel_tool_calls` and `stream_options.include_usage` are supported. Token caps are guidance and `usage` is estimated. Sampling parameters, penalties, `logprobs`, `seed` and `n > 1` are ignored.
+- Long input above roughly 36,000 characters may be uploaded as a paged text attachment with random read checks. A successful check cannot guarantee full recall. Oversized input returns `context_length_exceeded`. See the [upstream macOS measurements](https://github.com/ly6656/magpie-perplexity-cli/tree/98e46fee9de6b59afebb46378835469a1c27508c) for historical examples.
+- Images, PDFs, audio and video support `data:`, `http(s):` and `file:` URLs, up to 24 media files per request and 20 MiB per file. Local and inline attachments may be reused within a session for up to five idle minutes, with 64 cache entries. Remote URLs are rechecked on every request, including redirects. A proxy resolving a public name to a private address can defeat local address checks. Generated media arrive in Markdown, limited to 8 MiB per file and 12 MiB per turn.
+- Transient failures can trigger one retry on read-only queries or downloads. Chats are never replayed automatically on network failure. Rate limits pause the account for `retry_after` or 60 seconds by default. A disconnect before the session ID arrives or a network failure can leave the cloud turn running. Check the session before retrying, especially after `stop_unconfirmed`.
 
 ### Tests
 
-`node --test` uses a stand-in CLI and no network.
+Use the full source checkout. Run `node --test` with Node.js 22+ or `bun test ./plugin.test.mjs --timeout 20000`. `node scripts/bench-tools.mjs` simulates 500 tool rounds across four reloads. `node scripts/bench.mjs` measures local parsing, attachments and simulated conversations. `node scripts/host-check.mjs <magpie-bun> <host.js> [plugin-directory]` checks the installed Magpie host with temporary accounts and a mock CLI. These checks do not measure live inference speed or billing.
 
-### Acknowledgements
+## 致谢与许可 · Credits and license
 
-- **Alma**, an AI assistant: helped break down the requirements, coordinate the work and carry out acceptance checks.
-
-## 中文
-
-> **非官方项目。** 与 Perplexity 没有关联，未获其认可或支持。名称中的 “Perplexity” 只用来说明本插件运行的是哪个软件。
->
-> **使用前请自行确认条款。** Perplexity 的[可接受使用政策](https://www.perplexity.ai/hub/legal/aup)和[服务条款](https://www.perplexity.ai/hub/legal/terms-of-service)限制了与其服务相似或可替代其服务的产品，也限制条款未明确允许的用法。本项目不能断定这种用法是否被允许。账号可能被限制或停用，风险由你承担。
-
-这是一个 Magpie 供应商插件。它运行官方 [Perplexity CLI](https://github.com/perplexityai/perplexity)，把其中的模型以 `perplexity-cli/<模型>` 的形式接到 Magpie 兼容 OpenAI 的 Chat Completions 接口上。
-
-### 原理
-
-- 每次请求启动一次 `perplexity computer exec`，固定使用 `--device cloud --incognito --on-interaction fail`，在空的临时目录中运行，结束后删除该目录。
-- 工具定义和历史写进提示。模型用 `<tool_call>` 文本块请求工具，插件把它转成标准 `tool_calls`。是否执行由你的客户端决定，插件从不执行模型写的命令。
-- 后续轮次和工具结果会续接同一个云端会话，只发送新消息。系统提示或工具定义有小改动时，把改动一起发送；此前的消息有改动时，只有本插件生成的工具调用 ID 能证明是同一个对话，才会这样做。客户端撤掉最后一条用户消息、中间有几轮由别处回答、上一条回答有部分没送到客户端时，也会告诉模型。无法确定是哪个对话或改动过大时，新开会话重新发送全部内容。会话记录最多保留一小时、64 个，压缩存进缓存目录的 `sessions.store`（权限 600），插件重载不丢上下文。该文件含对话内容，删除即全部遗忘。
-- 用户消息里的图片（`image_url`，支持 data:、http(s):、file:）会解码成附件发给云端，是真正的视觉输入——模型直接看到像素，不是文件路径。同一内容哈希同一文件名，续接轮不重复上传；一次请求最多 24 个媒体文件（超出时留最新的）、单个最大 20 MB。读不到、过大或超出数量的在正文里明示，不会静默丢弃。
-- 云端生成的文件（图片、视频、音频）在轮次结束时拉回：图片以 data URL 内嵌进回答正文，客户端直接渲染；其他文件变成可下载链接；单文件最大 8 MB、一轮合计最大 12 MB，超限的在回答里写明文件名和大小。回答里 `pplx://` 内部链接会被剥掉。
-- 超过约 36,000 字符的输入会放进一个文本附件，因为 CLI 每条消息最多收 30 个附件。云端用自带的文件阅读工具读取，完全不用 shell。这个工具单次读取有大小上限，还会把超过 2,000 字符的行截断，所以提示里直接列出要读的分页，超长行先拆开并标明。英文约 128 万字符、密集中文约 32 万字符以内一次并行读完，再长就分步读。附件里埋了至少 12 个随机校验码，每页末尾必有一个，模型回答必须以 `READ:` 行回显全部校验码；缺一个就重试一次，仍缺就拒绝这次回答。校验码证明每页都读到过，不保证细节全部记住：分步读时，云端途中会压缩自己的记忆。
-- 插件不读取 CLI 的登录文件，登录由 CLI 自己处理。
-
-### 环境要求
-
-- Magpie
-- 官方 Perplexity CLI，以及有权使用它的账号
-- macOS。Linux 或许可用，但没有测试。不支持 Windows。
-
-### 安装
-
-1. 按[官方说明](https://github.com/perplexityai/perplexity/blob/main/docs/getting-started/install-and-update.md)安装 CLI：
-
-   ```sh
-   curl -fsSL https://releases.perplexity.ai/install.sh | sh
-   ```
-
-2. 只登录账号。这样不会把你的电脑连接成设备，本插件也不需要连接设备：
-
-   ```sh
-   perplexity login --account-only
-   perplexity account status
-   ```
-
-3. 从本目录的本地副本添加插件，再在 Magpie 中登录：
-
-   ```sh
-   magpie plugin add /path/to/magpie-perplexity-cli
-   magpie plugin login perplexity-cli
-   ```
-
-### 设置
-
-| 插件选项 | 环境变量 | 默认值 |
-|---|---|---|
-| `bin` | | 默认 `~/.local/bin/perplexity`，可用 `bin` 覆盖 |
-| `pplxHome` | `PPLX_HOME` | CLI 自己的默认位置（`~/.perplexity`） |
-| `maxConcurrent` | | `2` |
-| `timeoutMs` | | `600000` |
-| `stopOnCredits` | | `false`。设为 `true` 后，发现会话扣了积分就停止发送。检查在回答之后，所以拦不住第一笔。 |
-| `sessionStore` | | `$XDG_CACHE_HOME/magpie-perplexity-cli/sessions.store` 或 `~/.cache/...`：gzip 压缩的会话快照，用于续接，权限 600。 |
-| `contextChars` | | 默认 `2000000` 字符，即 Magpie 侧 1M token（按 2 字符 = 1 token）；可按下方实测上限调到 `3000000` 或 `4500000`。 |
-
-插件选项用 `magpie plugin options <插件> '<json>'` 设置。环境变量必须对 Magpie 应用可见，只在终端里设置不够。请求会消耗你 Perplexity 账号的用量和积分。
-
-### 可用模型
-
-列表来自 `perplexity computer models`，因账号而异。测试账号在 2026 年 12 月返回了 GPT-6.3 Astra、GPT-6.2 Sol、Gemini 4 Neon、Gemini Helium、Claude Fable 5.2、Claude Opus 5.5、Claude Opus 5.6、Claude Sonnet 5.6、Computer-1、GLM 5.3、Kimi K3、Grok 4.7、DeepSeek V4.1 Flash 1214 和 Amazon Ergo 1.0。其中只有 Opus 5.6 和 Sonnet 5.6 用本插件测试过。
-
-### 实测上限
-
-测试条件：CLI 2026.12.23，Apple 芯片 macOS，2026 年 12 月。输入为自造文本，埋入随机码让模型找出。
-
-| 模型 | 字符上限 | 测试内容 |
-|---|---|---|
-| Claude Opus 5.6 | 4,500,000 | 中英混合 451 万字符：校验码一次通过，7 个随机码全对，281 秒（一次） |
-| Claude Sonnet 5.6 | 3,000,000 | 没有用现在的分页方式测过 |
-| 其他模型 | 3,000,000 | 早先版本用 Gemini Helium 测过 300 万字符，没有用现在的分页方式复测 |
-
-Opus 5.6（medium）首轮耗时，每项只有一两次：
-
-| 输入 | 耗时 |
-|---|---|
-| 英文 110 万字符 | 34、36 秒 |
-| 代码、JSON、中文混合 39 万字符，带 30 个工具 | 24 秒 |
-| 密集中文 110 万字符 | 97 秒 |
-| 密集中文 197 万字符 | 148 秒 |
-| 中英混合 451 万字符 | 281 秒 |
-
-续接会话的后续轮次通常只要几秒；云端先压缩长会话的那一轮实测 33-35 秒。
-
-默认上下文为 1M（2,000,000 字符），表中更高的上限用 `contextChars` 开启。这是插件的上限，不是模型的上下文窗口。超出时返回 `context_length_exceeded`，不会截断。能找出随机码，不代表长文本里的每条指令都会被遵守。
-
-工具调用：10 次不同的单轮请求都得到了预期调用（每个模型 5 次）。样本很小。
-
-### 已知限制
-
-- 工具调用靠文本协议转换，不是原生功能。损坏的调用会纠正一次，仍不行就报错。
-- 云端自带的工具无法完全关闭，所以 shell 和命令执行被**全面禁止**——附件原生摄取根本不需要 shell。只放行只读摄取工具（read/grep/glob/cite）、云端压缩自己记忆的动作，和用户要求时的媒体生成链路（产物不出云端工作区，由插件自己拉回）。看到其他动作就停止，丢弃结果，重试一次，再犯就报错。停止时，云端动作可能已经发生。
-- **你的提示、工具定义、工具结果和历史都会发送给 Perplexity，长内容会作为附件上传。** 请勿发送机密。
-- 带工具时，即使用流式，也要等回答校验完才给出。不带工具时，CLI 输出多少就转发多少，但 CLI 通常一次给出整段回答。
-- 用户消息里的图片、PDF、音频、视频会成为附件，支持 `data:`、`http(s):`、`file:` URL。远程图片由你的电脑下载，指向本机或局域网的地址一律不取，跳转后也会重新检查。使用代理时由代理解析域名，代理把公网域名解析到内网的情况拦不住。`file:` 只接受内容确实是媒体的普通文件。
-- 工具开启时，回答里写出完整的 `<tool_call>` 示例会被当成调用或报错；单独写在反引号里的标签按普通文字处理。
-- 支持 `stop`、`max_tokens`（作为指导）、`response_format`、`parallel_tool_calls` 和 `stream_options.include_usage`。`temperature`、`top_p`、`logprobs`、`seed`、各种 penalty 和 `n>1` 会被接受并忽略。
-- `usage` 中的 token 数是估算，CLI 不提供。
-
-### 测试
-
-`node --test` 使用假 CLI，不联网。
-
-### 致谢
-
-- **Alma**，AI 助手：参与了需求拆解、任务协调和验收。
-
-## License
-
-[MIT](LICENSE)
+- 上游项目 / Upstream: [ly6656/magpie-perplexity-cli](https://github.com/ly6656/magpie-perplexity-cli)
+- Alma（AI 助手）参与了需求拆解、任务协调和验收。Alma, an AI assistant, helped with requirements, coordination and acceptance checks.
+- [MIT License](LICENSE)

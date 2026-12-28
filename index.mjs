@@ -1,22 +1,27 @@
 import fs from "node:fs";
-import os from "node:os";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createChat } from "./chat.mjs";
-import { CliError, cliError, createCli } from "./cli.mjs";
+import { createMediaCache } from "./media.mjs";
+import { CliError, createCli, createQueue, requestLimits } from "./cli.mjs";
+import { cacheDir, resolveBin } from "./platform.mjs";
+import { checkAccount, createSignIns, emailOf, identity, ours, profilePath } from "./profiles.mjs";
+import { createSessions } from "./sessions.mjs";
+import { readCatalog, standardModels } from "./speeds.mjs";
 
-const ID = "perplexity-cli", NAME = "Perplexity CLI (unofficial)", BASE = "https://perplexity-cli.invalid", SDK = "@ai-sdk/openai-compatible";
+const ID = "perplexity-cli", NAME = "Perplexity CLI Plus (unofficial)", BASE = "https://perplexity-cli.invalid", SDK = "@ai-sdk/openai-compatible";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SESSION_HEADER = "x-perplexity-cli-session";
+const digest = (s) => createHash("sha256").update(s).digest("hex");
+const integer = (value, fallback, min, max) => Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
 
-// Characters whose every part was seen read and whose planted codes came back right (README).
-export const TESTED = { pplx_asi_opus_5_6: 4_500_000, pplx_asi_sonnet_5_6: 3_000_000 };
-// Default advertised context is 1M tokens (2 chars/token); higher measured ceilings are opt-in via contextChars.
-export const DEFAULT_CHARS = 2_000_000;
-export const limitOf = (id) => DEFAULT_CHARS;
+// Magpie calls every exported function as a plugin. Keep helpers private.
+const DEFAULT_CHARS = 2_000_000;
 
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
 
-function entry(m, maxChars = limitOf(m.id)) {
+function entry(m, maxChars) {
   return {
     id: m.id, providerID: ID, name: m.name, description: `${m.description} (Perplexity CLI, cloud)`,
     api: { id: m.id, url: `${BASE}/v1`, npm: SDK }, status: "active", headers: {}, options: {},
@@ -25,43 +30,37 @@ function entry(m, maxChars = limitOf(m.id)) {
     limit: { context: Math.floor(maxChars / 2), output: 32_000 },
     reasoning: m.efforts.length > 0, attachment: true, tool_call: true, modalities: { input: ["text", "image", "audio", "video", "file"], output: ["text"] },
     variants: Object.fromEntries(m.efforts.map((e) => [e, {}])),
+    fast: Boolean(m.targets?.priority), serviceTiers: Object.keys(m.targets ?? {}),
     capabilities: { temperature: false, reasoning: m.efforts.length > 0, attachment: true, toolcall: true, interleaved: false,
       input: { text: true, image: true, audio: true, video: true, pdf: true }, output: { text: true, image: false, audio: false, video: false, pdf: false } },
   };
 }
 
-export default async function PerplexityCliPlugin(input = {}, options = {}) {
-  const own = { ...input?.magpie?.options, ...options };
-  const maxCharsOf = (id) => own.contextChars ?? limitOf(id);
-  const cacheFile = own.modelCache ?? path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "magpie-perplexity-cli", "models.json");
-  // runLog is off by default; setting it writes one JSON line a run, without message contents.
-  const onRun = own.runLog ? (r) => {
-    try {
-      if (fs.existsSync(own.runLog) && fs.statSync(own.runLog).size > 1_000_000) fs.renameSync(own.runLog, `${own.runLog}.old`);
-      fs.appendFileSync(own.runLog, `${JSON.stringify(r)}\n`, { mode: 0o600 });
-    } catch { /* logging never breaks a run */ }
-  } : undefined;
-  const cli = createCli({
-    bin: own.bin ?? path.join(os.homedir(), ".local/bin/perplexity"), home: own.pplxHome ?? process.env.PPLX_HOME, // unset: the CLI's own default, ~/.perplexity
-    configFile: path.join(HERE, "cli-config.toml"),
-    maxConcurrent: own.maxConcurrent ?? 2, timeoutMs: own.timeoutMs ?? 600_000, lingerMs: own.lingerMs,
-    ...(onRun ? { onRun } : {}),
-  });
-
-  let list, listAt = 0, asking;
-  const cached = () => { const v = readJson(cacheFile); return Array.isArray(v) && v.length && v.every((m) => typeof m?.id === "string" && Array.isArray(m.efforts)) ? v : null; };
+function catalog(cli, checkIdentity, cacheFile, showSpeedModels) {
+  let list, listAt = 0, asking, fallback = false;
+  const cached = () => {
+    const v = cacheFile && readJson(cacheFile);
+    return Array.isArray(v) && v.length && v.every((m) => typeof m?.id === "string" && Array.isArray(m.efforts)) ? standardModels(v) : null;
+  };
   async function models(maxAge = 30 * 60_000) {
+    if (asking) return asking;
     if (list && Date.now() - listAt < maxAge) return list;
-    asking ??= cli.json(["computer", "models", "--efforts"]).then((v) => {
-      const got = (v.models ?? []).filter((m) => /^[\w.-]+$/.test(m.model ?? "")).map((m) => ({ id: m.model, name: m.label ?? m.model, description: m.description ?? "", efforts: m.efforts ?? [], defaultEffort: m.default_effort }));
+    asking = checkIdentity().then(() => cli.json(["computer", "models", "--efforts"])).then((v) => {
+      const got = readCatalog(v.models, showSpeedModels);
       if (!got.length) throw new CliError("The CLI returned no models. / CLI 没有返回模型。", "no_models");
-      list = got; listAt = Date.now();
-      try { fs.mkdirSync(path.dirname(cacheFile), { recursive: true }); fs.writeFileSync(cacheFile, JSON.stringify(got)); } catch { /* only a cache */ }
+      list = got; listAt = Date.now(); fallback = false;
+      if (cacheFile) {
+        try { fs.mkdirSync(path.dirname(cacheFile), { recursive: true, mode: 0o700 }); fs.writeFileSync(cacheFile, JSON.stringify(standardModels(got)), { mode: 0o600 }); } catch { /* only a cache */ }
+      }
       return got;
     }).catch((e) => {
-      const old = list ?? cached(); // the CLI's own last answer, for when it is offline
+      const old = list ? standardModels(list) : cached();
+      if ([401, 402, 403, 429].includes(e.status) || ["no_models", "shutting_down"].includes(e.code)) {
+        list = undefined;
+        throw e;
+      }
       if (!old) throw e;
-      list = old; listAt = Date.now() - 29 * 60_000;
+      list = old; listAt = Date.now() - 29 * 60_000; fallback = true;
       return old;
     }).finally(() => { asking = undefined; });
     return asking;
@@ -72,82 +71,177 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
     if (old) models().catch(() => {});
     return old;
   };
-  const modelMap = async () => Object.fromEntries((await models()).map((m) => [m.id, entry(m, maxCharsOf(m.id))]));
-
-  // stopOnCredits: once a session is seen to cost credits, send nothing more. The check comes after
-  // the answer, so the first charge isn't prevented.
-  let charged = 0;
-  const pending = new Set();
-  const onSession = (thread) => {
-    if (!thread || !own.stopOnCredits) return;
-    const timer = setTimeout(async () => {
-      pending.delete(timer);
-      try { const u = await cli.json(["computer", "session", "usage", thread]); if (u.credits > 0) charged = u.credits; } catch { /* unknown is not a charge */ }
-    }, own.chargeCheckMs ?? 5000);
-    timer.unref?.();
-    pending.add(timer);
+  models.fallback = () => fallback;
+  // An explicit refresh or re-login can change entitlements while a turn is
+  // queued. Never substitute a different target for a prepared prompt.
+  models.checkSpeed = (baseId, tier, target) => {
+    if (list?.find((m) => m.id === baseId)?.targets?.[tier] !== target) {
+      throw new CliError("等待时速度档位已失效或发生变化。请刷新模型后重新选择。", "unsupported_service_tier", 400);
+    }
   };
-  const blocked = () => charged > 0 ? new CliError("The last session cost credits and stopOnCredits is on, so nothing more is sent until the plugin reloads. / 上一个会话扣了积分，且已开启 stopOnCredits，重载前不再发送。", "credits_spent", 402) : null;
+  models.invalidate = () => { list = undefined; listAt = 0; };
+  models.drain = () => asking?.catch(() => {});
+  return models;
+}
 
-  const sessionStore = own.sessionStore ?? path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "magpie-perplexity-cli", "sessions.store");
-  const chat = createChat({ cli, models, limitOf: maxCharsOf, onSession, blocked, sessionStore });
-  const signedIn = async () => {
-    const s = await cli.json(["account", "status"]);
-    if (!s.signed_in) throw cliError("sign_in_required");
-    return s;
+export default async function PerplexityCliPlugin(input = {}, options = {}) {
+  const own = { ...input?.magpie?.options, ...options };
+  const maxCharsOf = () => own.contextChars ?? DEFAULT_CHARS;
+  const cacheFile = own.modelCache ?? path.join(cacheDir, "models.json");
+  const sessionStore = own.sessionStore ?? path.join(cacheDir, "sessions.store");
+  const mediaCache = createMediaCache(integer(own.mediaCacheMB, 32, 0, 256) * 1024 * 1024);
+  const loopLimit = own.loopLimit === 0 ? 0 : integer(own.loopLimit, 4, 3, 100);
+  const loopTools = Array.isArray(own.loopTools) && own.loopTools.every((n) => typeof n === "string") ? own.loopTools : undefined;
+  const onRun = own.runLog ? (r) => {
+    try {
+      if (fs.existsSync(own.runLog) && fs.statSync(own.runLog).size > 1_000_000) fs.renameSync(own.runLog, `${own.runLog}.old`);
+      fs.mkdirSync(path.dirname(own.runLog), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(own.runLog, `${JSON.stringify(r)}\n`, { mode: 0o600 });
+    } catch { /* logging never breaks a run */ }
+  } : undefined;
+
+  const defaultHome = own.pplxHome ?? process.env.PPLX_HOME;
+  const cliOptions = { bin: resolveBin(own.bin), binArgs: own.binArgs, configFile: path.join(HERE, "cli-config.toml") };
+  const sharedQueue = createQueue({
+    limit: integer(own.maxConcurrent, 2, 1, 1000), serialAccounts: own.stopOnCredits === true,
+    queueMs: integer(own.queueMs, 120_000, 1, 2_147_483_647), maxQueued: integer(own.maxQueued, 64, 0, 1000),
+  });
+  const profiles = new Map(), accounts = new Map();
+  let defaultSessions, closed = false;
+  const signIns = createSignIns({
+    cliOptions, defaultHome, root: own.profilesDir,
+    accepted(email) {
+      accounts.get(email)?.signedIn();
+      for (const p of profiles.values()) if (p.email === email) p.models.invalidate();
+    },
+  });
+
+  function runtime(auth) {
+    if (closed) throw new CliError("插件正在关闭。", "shutting_down", 503);
+    const email = identity(auth);
+    const extra = Object.hasOwn(auth, "profileHome");
+    const home = extra ? profilePath(auth.profileHome) : defaultHome;
+    const key = digest(JSON.stringify([email, home, extra]));
+    if (profiles.has(key)) return profiles.get(key);
+    // Rebinding the same email to a different profile must not reset credit
+    // protection or the rate-limit deadline. Its cloud sessions stay separate.
+    const limits = accounts.get(email) ?? requestLimits();
+    accounts.set(email, limits);
+    const checkIdentity = (signal) => checkAccount(cli, email, signal);
+    const cli = createCli({ ...cliOptions, home, sharedQueue, checkIdentity, limits,
+      timeoutMs: own.timeoutMs ?? 600_000, lingerMs: own.lingerMs,
+      stopOnCredits: own.stopOnCredits === true, chargeCheckMs: own.chargeCheckMs });
+    const models = catalog(cli, checkIdentity, cacheFile && `${cacheFile}.${key}`, own.showSpeedModels === true);
+    const state = { email, home, cli, models, checkIdentity,
+      chat(body, signal, scope) {
+        // Preserve the default profile's v0.6 store and scope keys. Extra profiles
+        // get their own files, including with user-specified cache paths.
+        const sessions = extra ? createSessions({ storeFile: sessionStore && `${sessionStore}.${key}` })
+          : (defaultSessions ??= createSessions({ storeFile: sessionStore }));
+        state.chat = createChat({ cli, models, limitOf: maxCharsOf, blocked: cli.blocked, sessions,
+          onRun, mediaCache, loopLimit, loopTools });
+        return state.chat(body, signal, scope);
+      },
+    };
+    profiles.set(key, state);
+    return state;
+  }
+
+  const modelMap = async (_, { auth, refresh } = {}) => {
+    if (!ours(auth)) return {};
+    try {
+      const { models } = runtime(auth);
+      const map = Object.fromEntries((await models(refresh ? 0 : undefined)).map((m) => [m.id, entry(m, maxCharsOf())]));
+      if (models.fallback()) map[Symbol.for("magpie.fellBack")] = true;
+      return map;
+    } catch (e) {
+      if (e.status === 401) e.signIn = "expired";
+      throw e;
+    }
   };
-  const ours = (auth) => auth?.type === "oauth" && auth.source === "perplexity-cli";
-  const fail = (status, message, type) => Response.json({ error: { message, type } }, { status });
+  const fail = (status, message, type, code) => Response.json({ error: { message, type, code } }, { status });
 
   return {
     async config(config) {
-      let known = {};
-      try { known = await modelMap(); } catch { /* no CLI yet: the provider still shows, so it can be signed in */ }
+      // A provider-wide fallback list could give another account the wrong models.
       config.provider ??= {};
-      config.provider[ID] = { ...config.provider[ID], name: NAME, npm: SDK, api: `${BASE}/v1`, models: known, searches: false };
+      config.provider[ID] = { ...config.provider[ID], name: NAME, npm: SDK, api: `${BASE}/v1`, models: {}, searches: false };
     },
     provider: { id: ID, models: modelMap },
+    // Magpie's session ID is supplied to this hook even when the forwarded
+    // request has no x-magpie-session header. Only touch our own provider.
+    "chat.headers"(input, output) {
+      if (input.model?.providerID === ID && input.sessionID) {
+        output.headers[SESSION_HEADER] = digest(input.sessionID);
+      }
+    },
     auth: {
       provider: ID,
-      methods: [{
-        type: "oauth", label: "Perplexity CLI sign-in on this computer / 使用本机 CLI 的登录",
-        async authorize() {
-          return { url: "", method: "auto", instructions: "Checks the official CLI's sign-in. Tokens are neither read nor stored. / 检查官方 CLI 的登录状态，不读取也不保存令牌。",
-            async callback() {
-              try {
-                const s = await signedIn();
-                return { type: "success", source: "perplexity-cli", accountId: s.email ?? "Perplexity CLI", access: "", refresh: "", expires: 0 };
-              } catch (e) { return { type: "failed", error: e.message }; }
-            } };
-        },
-      }],
+      single: false,
+      methods: signIns.methods,
+      same(a, b) {
+        const email = emailOf(a?.accountId);
+        if (email && ours(a) && ours(b)) return email === emailOf(b.accountId);
+      },
       async loader(getAuth) {
         if (!ours(await getAuth())) return {};
         return {
           baseURL: `${BASE}/v1`, apiKey: "",
           async fetch(url, init) {
-            if (!ours(await getAuth())) return fail(401, "Sign in to Perplexity CLI in Magpie first. / 请先在 Magpie 登录 Perplexity CLI。", "authentication_error");
+            const auth = await getAuth();
+            if (!ours(auth)) return fail(401, "Sign in to Perplexity CLI in Magpie first. / 请先在 Magpie 登录 Perplexity CLI。", "authentication_error");
             const req = new Request(url, init), route = new URL(req.url).pathname;
-            if (req.method === "GET" && route === "/v1/models") return Response.json({ object: "list", data: (await models()).map((m) => ({ id: m.id, object: "model", owned_by: ID })) });
+            let state;
+            try {
+              state = runtime(auth);
+              if (req.method === "GET" && route === "/v1/models") return Response.json({ object: "list", data: (await state.models()).map((m) => ({
+                id: m.id, object: "model", owned_by: ID, service_tiers: Object.keys(m.targets ?? {}),
+              })) });
+            } catch (e) { return fail(e.status ?? 500, e.message, e.status === 401 ? "authentication_error" : "upstream_error", e.code); }
             if (req.method !== "POST" || route !== "/v1/chat/completions") return fail(404, "Only Chat Completions is supported. / 仅支持 Chat Completions。", "invalid_request_error");
             let body;
             try { body = await req.json(); } catch { return fail(400, "The request is not valid JSON. / 请求不是有效的 JSON。", "invalid_request_error"); }
-            return chat(body, init?.signal ?? req.signal);
+            // Magpie can give otherwise identical histories to independent projects and subagents.
+            // Use its routing metadata locally only. Neither paths nor account names go to the CLI.
+            const scope = [auth.accountId, state.home,
+              ...["session", "work-dir", "subagent", "parent-subagent"].map((key) => req.headers.get(`x-magpie-${key}`))];
+            const origin = [req.headers.get(SESSION_HEADER), req.headers.get("x-magpie-caller-agent"), req.headers.get("x-magpie-caller-via")];
+            if (origin.some(Boolean)) scope.push(...origin);
+            const scopeId = scope.some(Boolean) ? digest(JSON.stringify(scope)) : "";
+            return state.chat(body, init?.signal ?? req.signal, scopeId);
           },
         };
       },
-      async usage(getAuth) {
-        if (!ours(await getAuth())) return { error: "Not signed in / 未登录", signIn: "kept" };
+      async usage(getAuth, _, { signal } = {}) {
+        const auth = await getAuth();
+        if (!ours(auth)) return { error: "Not signed in / 未登录", signIn: "kept" };
         try {
-          const [s, u] = await Promise.all([signedIn(), cli.json(["computer", "usage"])]);
-          const show = (name, display, more = {}) => ({ name, used: 0, display, text: true, aside: true, ...more });
-          const windows = [];
-          windows.push(show("Credits / 可用积分", typeof u.balance?.credits === "number" ? u.balance.credits.toFixed(2) : "unavailable / 读不到"));
-          if (typeof u.included?.percent_used === "number") windows.push(show("Weekly plan usage / 每周套餐用量", `${u.included.percent_used}%`, u.included.resets_at ? { resetsAt: u.included.resets_at } : {}));
+          const { cli, checkIdentity } = runtime(auth);
+          const s = await checkIdentity(signal);
+          const u = await cli.json(["computer", "usage"], 20_000, false, signal);
+          const windows = [{ name: "Credits / 可用积分", aside: true,
+            display: Number.isFinite(u.balance?.credits) ? u.balance.credits.toFixed(2) : "unavailable / 读不到" }];
+          const used = u.included?.percent_used;
+          if (Number.isFinite(used) && used >= 0) {
+            const weekly = !u.included.kind || u.included.kind === "weekly";
+            windows.push({ name: weekly ? "Weekly plan usage / 每周套餐用量" : "Plan usage / 套餐用量",
+              used, display: `${used}%`, aside: own.routeByUsage === false,
+              ...(weekly ? { span: 604800 } : {}), resetsAt: u.included.resets_at });
+          }
           return { plan: s.capabilities?.plan?.tier, user: s.email, windows, signIn: "kept" };
         } catch (e) { return { error: e.message, signIn: e.status === 401 ? "expired" : "kept" }; }
       },
     },
-    async dispose() { for (const t of pending) clearTimeout(t); await cli.dispose(); },
+    async dispose() {
+      closed = true;
+      sharedQueue.close();
+      await Promise.all([signIns.dispose(), ...[...profiles.values()].map(async ({ cli, models }) => {
+        await cli.dispose();
+        await models.drain();
+      })]);
+      profiles.clear();
+      accounts.clear();
+      mediaCache.clear();
+    },
   };
 }

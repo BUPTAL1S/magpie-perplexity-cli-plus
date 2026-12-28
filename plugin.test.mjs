@@ -2,16 +2,22 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import plugin from "./index.mjs";
+import { createChat } from "./chat.mjs";
 import http from "node:http";
-import { fetchable, normalizeMedia } from "./media.mjs";
+import { createMediaCache, fetchable, normalizeMedia } from "./media.mjs";
 import { judge, stepName } from "./guard.mjs";
-import { deflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { createSessions } from "./sessions.mjs";
-import { build, INLINE_CHARS, LINE_CHARS } from "./prompt.mjs";
-import { readCalls, validate } from "./toolcalls.mjs";
+import { readCatalog } from "./speeds.mjs";
+import { build, INLINE_CHARS, LINE_CHARS, measure } from "./prompt.mjs";
+import { readCalls, repeatCount, validate } from "./toolcalls.mjs";
+import { childEnv, localWindowsPath, safeWindowsName, windowsBin } from "./platform.mjs";
+import { cliError, createCli, createQueue } from "./cli.mjs";
 
 for (const k of Object.keys(process.env)) if (/_proxy$/i.test(k)) delete process.env[k]; // tests choose their own route
 
@@ -21,8 +27,7 @@ const CALL = '<tool_call>{"name":"shell","arguments":{"command":"uname -sm; host
 // A stand-in CLI. Each exec takes the next step of `script` and logs its arguments and stdin.
 // Unless s.read is false it emits a native read step for each attachment and prefixes the answer
 // with the READ line a model would write after seeing every READ-CHECK code in the file.
-const FAKE = `#!${process.execPath}
-import fs from "node:fs"; import path from "node:path";
+const FAKE = `import fs from "node:fs"; import path from "node:path";
 const dir = path.dirname(process.argv[1]), args = process.argv.slice(2), say = (o) => console.log(JSON.stringify(o));
 if (args[1] === "models") { say({ models: [{ model: "m1", label: "M1", efforts: ["low", "medium"], default_effort: "medium" }] }); process.exit(); }
 if (args[0] === "account") { say({ signed_in: !fs.existsSync(dir + "/out"), email: "a@b.c", capabilities: { plan: { tier: "pro" } } }); process.exit(); }
@@ -34,9 +39,8 @@ const files = args.flatMap((a, i) => a === "--attach" ? [args[i + 1]] : []).map(
 fs.appendFileSync(log, JSON.stringify({ args, input, files, cwd: process.cwd(), listing: fs.readdirSync("."), env: Object.keys(process.env) }) + "\\n");
 const s = script[Math.min(n, script.length - 1)], resumed = args.includes("--resume");
 process.on("SIGINT", () => { fs.writeFileSync(dir + "/stopped", ""); say({ type: "turn.cancelled" }); process.exit(130); });
-if (s.lock) { fs.mkdirSync("l/x", { recursive: true }); fs.chmodSync("l", 0o000); }
 for (const line of s.raw ?? []) console.log(line);
-if (s.orphan) (await import("node:child_process")).spawn("/bin/sleep", ["8"], { stdio: ["ignore", "inherit", "ignore"], detached: true }).unref();
+if (s.orphan) (await import("node:child_process")).spawn(process.execPath, ["-e", "setTimeout(()=>{},8000)"], { cwd: path.dirname(dir), stdio: ["ignore", "inherit", "ignore"], windowsHide: true }).unref();
 if (!s.noStart) say({ type: "session.started", thread_id: "t" + n, resumed, target: s.target ?? (resumed ? null : "cloud") });
 let marks = [];
 if (s.read !== false) for (const [name, text] of files) {
@@ -46,36 +50,144 @@ if (s.read !== false) for (const [name, text] of files) {
 }
 for (const e of s.events ?? []) say(e);
 if (s.hang) setInterval(() => {}, 1000);
-else if (s.error) { say({ type: "error", code: s.error }); process.exitCode = 1; }
+else if (s.error) { say({ type: "error", code: s.error, retry_after: s.retryAfter }); process.exitCode = 1; }
 else {
   const prefix = marks.length && s.noRead !== true ? "READ:" + [...marks, ...(s.extra ?? [])].join(",") + (s.comma ? "," : "") + "\\n" : "";
   for (const m of s.grow ?? []) say({ type: "item.updated", item: { id: "a", kind: "answer_markdown", markdown: prefix + m } });
+  if (s.hold) while (!fs.existsSync(dir + "/continue")) await new Promise((r) => setTimeout(r, 10));
   say({ type: "item.completed", item: { id: "a", kind: "answer_markdown", markdown: prefix + s.answer } });
   say({ type: "turn.completed" });
   if (s.linger) { process.removeAllListeners("SIGINT"); process.on("SIGINT", () => {}); process.on("SIGTERM", () => {}); setInterval(() => {}, 1000); }
-  if (s.asset) {
+  for (const { asset, bytes, size } of s.assets ?? (s.asset ? [s] : [])) {
     const folder = args.find((a) => a.startsWith("--save-assets="))?.slice(14);
-    fs.writeFileSync(path.join(folder, s.asset), Buffer.from(s.bytes ?? "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"));
-    say({ type: "assets.saved", folder, files: [{ name: s.asset, path: path.join(folder, s.asset), saved: true, bytes: 70 }] });
+    const file = path.join(folder, asset);
+    fs.writeFileSync(file, Buffer.from(bytes ?? "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"));
+    if (size) fs.truncateSync(file, size);
+    say({ type: "assets.saved", folder, files: [{ name: asset, path: file, saved: true, bytes: 70 }] });
   }
 }
 `;
 
+const fakeOptions = (dir) => ({
+  bin: process.execPath, binArgs: [path.join(dir, "fake.mjs")], modelCache: path.join(dir, "models.json"),
+  profilesDir: path.join(dir, "独立 账号"),
+  runLog: path.join(dir, "runs.jsonl"), sessionStore: path.join(dir, "sessions.store"), pplxHome: dir, chargeCheckMs: 10,
+});
+const legacyAuth = { type: "oauth", source: "perplexity-cli", accountId: "a@b.c" };
+const listDefault = (p, refresh) => p.provider.models({}, { auth: legacyAuth, refresh });
+const modelFile = (dir) => path.join(dir, "models.json." + createHash("sha256")
+  .update(JSON.stringify([legacyAuth.accountId, dir, false])).digest("hex"));
+function assertStopped(dir) {
+  if (process.platform === "win32") {
+    assert.equal(fs.readFileSync(path.join(dir, "session.log"), "utf8").trim(), "computer session stop t0 -y --json");
+  } else assert.ok(fs.existsSync(path.join(dir, "stopped")));
+}
+
+async function waitForRun(log, before = 0) {
+  const deadline = Date.now() + 10_000;
+  while (log().length <= before) {
+    assert.ok(Date.now() < deadline, "fake CLI did not start");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 async function setup(t, script, options = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-test-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc 测试-"));
   const bin = path.join(dir, "fake.mjs");
   fs.writeFileSync(bin, FAKE, { mode: 0o755 });
   fs.writeFileSync(path.join(dir, "script.json"), JSON.stringify(script));
-  const p = await plugin({}, { bin, modelCache: path.join(dir, "models.json"), runLog: path.join(dir, "runs.jsonl"), sessionStore: path.join(dir, "sessions.store"), pplxHome: dir, chargeCheckMs: 10, ...options });
+  const p = await plugin({}, { ...fakeOptions(dir), ...options });
   t.after(async () => { await p.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const auth = async () => ({ type: "oauth", source: "perplexity-cli" });
+  const auth = async () => ({ ...legacyAuth });
   const loader = await p.auth.loader(auth);
-  const log = () => fs.existsSync(path.join(dir, "log.jsonl")) ? fs.readFileSync(path.join(dir, "log.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
-  const ask = (body, signal) => loader.fetch("https://x.invalid/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }], ...body }), signal });
+  const log = () => {
+    const file = path.join(dir, "log.jsonl");
+    if (!fs.existsSync(file)) return [];
+    // The polling reader may see a newly created file before the CLI finishes its write.
+    return fs.readFileSync(file, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line));
+  };
+  const ask = (body, signal, headers) => loader.fetch("https://x.invalid/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }], ...body }), signal, headers });
   return { p, dir, auth, log, ask };
 }
 const events = async (res) => (await res.text()).split("\n\n").filter((l) => l.startsWith("data: {")).map((l) => JSON.parse(l.slice(6)));
 const step = (command, tool_name = "bash") => ({ type: "item.started", item: { kind: "step", tool_name, status: "pending", detail: [{ kind: "command", text: command }] } });
+
+test("Windows CLI discovery: custom install, user PATH after launch, overrides and missing CLI", () => {
+  const env = { LOCALAPPDATA: "C:\\用户\\本地", USERPROFILE: "C:\\用户", Path: ';;.;relative;"D:\\环境 甲\\bin"' };
+  const regular = path.win32.join(env.LOCALAPPDATA, "perplexity\\cli\\current\\perplexity.exe");
+  const custom = "D:\\工具 乙\\perplexity\\cli\\current\\perplexity.exe";
+  const local = "C:\\用户\\.local\\bin\\perplexity.exe", inherited = "D:\\环境 甲\\bin\\perplexity.exe";
+  const find = (files, bin) => windowsBin(bin, env, () => path.win32.dirname(custom), (p) => files.includes(p));
+  assert.equal(find([regular, local, inherited, custom]), regular);
+  assert.equal(find([local, inherited, custom]), local);
+  assert.equal(find([inherited, custom]), inherited);
+  assert.equal(find([custom]), custom);
+  for (const bin of [custom, "D:/工具 乙/perplexity", "D:\\工具 乙\\perplexity\\cli", `"${path.win32.dirname(custom)}"`]) {
+    assert.equal(find([regular, custom], bin), custom);
+  }
+  assert.equal(find([regular], "%LOCALAPPDATA%\\custom.exe"), `${env.LOCALAPPDATA}\\custom.exe`);
+  assert.equal(find(["perplexity.exe", "relative\\perplexity.exe"]), regular);
+  assert.ok(!cliError("unknown", `error near ${custom}`).message.includes("工具"));
+});
+
+test("Windows attachment paths must be regular local names, including on cloud output", () => {
+  assert.ok(localWindowsPath("D:\\项目 A\\项目图.png"));
+  for (const p of ["\\\\server\\share\\a.png", "\\\\?\\C:\\a.png", "D:relative.png", "C:\\folder\\..\\a.png", "C:\\foo:bar"]) {
+    assert.equal(localWindowsPath(p), false, p);
+  }
+  for (const name of ["CON", "aux.pdf", "lpt2.png", "file:stream", "..", "file. ", "a/b.png"]) {
+    assert.equal(safeWindowsName(name), false);
+    if (process.platform === "win32") {
+      assert.equal(judge({ type: "assets.saved", folder: "C:\\out", files: [{ name }] }, { assetsDir: "C:\\out" }).kind, "device");
+    }
+  }
+  const env = childEnv({ proxy: false });
+  assert.ok(!Object.keys(env).some((k) => /_PROXY$/i.test(k)));
+  if (process.platform === "win32") {
+    for (const name of ["USERPROFILE", "LOCALAPPDATA", "TEMP", "SystemRoot"]) assert.equal(env[name], process.env[name]);
+  }
+});
+
+test("Magpie refresh re-reads all models and their effort variants", async (t) => {
+  const { p, dir } = await setup(t, []);
+  assert.deepEqual(Object.keys(await listDefault(p)), ["m1"]);
+  const bin = path.join(dir, "fake.mjs");
+  fs.writeFileSync(bin, fs.readFileSync(bin, "utf8").replace("models: [", 'models: [{ model: "another-2.0", efforts: [] }, '));
+  const catalog = await listDefault(p, true);
+  assert.deepEqual(Object.keys(catalog), ["another-2.0", "m1"]);
+  assert.deepEqual(Object.keys(catalog.m1.variants), ["low", "medium"]);
+  assert.equal(catalog["another-2.0"].reasoning, false);
+});
+
+test("Claude Code tools round-trip Windows paths, quotes, CRLF and Unicode without executing them", async (t) => {
+  const args = { file_path: "D:\\新建 文件夹\\notes\\test.ts", content: 'const msg = "早安";\r\n// 🐦\r\n' };
+  const tools = [{ type: "function", function: { name: "Write", parameters: {
+    type: "object", required: ["file_path", "content"], properties: { file_path: { type: "string" }, content: { type: "string" } },
+  } } }];
+  const answer = `<tool_call>${JSON.stringify({ name: "Write", arguments: args })}</tool_call>`;
+  const { ask, log } = await setup(t, [{ answer: answer + answer }, { answer: "已完成" }]);
+  const messages = [{ role: "user", content: "写文件" }];
+  const m = (await (await ask({ tools, messages })).json()).choices[0].message;
+  assert.equal(m.tool_calls.length, 1);
+  assert.deepEqual(JSON.parse(m.tool_calls[0].function.arguments), args);
+  const done = await ask({ tools, messages: [...messages, m, { role: "tool", tool_call_id: m.tool_calls[0].id, content: "写入成功" }] });
+  assert.equal((await done.json()).choices[0].message.content, "已完成");
+  assert.ok(log()[1].args.includes("--resume") && log()[1].input.includes("写入成功"));
+});
+
+test("Magpie sessions, project folders and subagents cannot resume one another's identical histories", async (t) => {
+  const { ask, log } = await setup(t, [{ answer: "ok" }]);
+  const a = { "x-magpie-session": "private-session", "x-magpie-work-dir": "D:/private-project" };
+  const next = { messages: [user("hi"), bot("ok"), user("more")] };
+  await ask({}, undefined, a);
+  for (const changed of [{ "x-magpie-session": "b" }, { "x-magpie-work-dir": "D:/b" }, { "x-magpie-subagent": "worker" }]) {
+    await ask(next, undefined, { ...a, ...changed });
+    assert.ok(!log().at(-1).args.includes("--resume"));
+  }
+  await ask(next, undefined, a);
+  assert.equal(resumedFrom(log().at(-1)), "t0");
+  assert.ok(log().every((l) => !l.input.includes("private-")));
+});
 
 test("tool call and return, whole reply, continuing the same session", async (t) => {
   const { ask, log } = await setup(t, [{ answer: CALL }, { answer: "Darwin arm64" }]);
@@ -135,7 +247,7 @@ test("cloud command: stopped, retried once in a new session, never passed on", a
   const cloud = { events: [step("uname -sm; hostname")], hang: true };
   const ok = await setup(t, [cloud, { answer: CALL }]);
   assert.equal((await (await ok.ask({ tools: [SHELL] })).json()).choices[0].finish_reason, "tool_calls");
-  assert.ok(fs.existsSync(path.join(ok.dir, "stopped")));
+  assertStopped(ok.dir);
   assert.ok(!ok.log()[1].args.includes("--resume"));
   const no = await setup(t, [cloud]);
   assert.equal((await (await no.ask({ tools: [SHELL] })).json()).error.code, "cloud_tool_used");
@@ -185,11 +297,11 @@ test("client leaving, streamed or not, stops the CLI", async (t) => {
     const { ask, dir, log } = await setup(t, [{ hang: true }]);
     const c = new AbortController();
     const going = ask({ stream }, c.signal).catch(() => {});
-    while (!log().length) await new Promise((r) => setTimeout(r, 20));
+    await waitForRun(log);
     await new Promise((r) => setTimeout(r, 100));
     c.abort();
     await going;
-    assert.ok(fs.existsSync(path.join(dir, "stopped")));
+    assertStopped(dir);
   }
 });
 
@@ -198,18 +310,50 @@ test("timeout, unload and the concurrency cap", async (t) => {
   assert.equal((await slow.ask({})).status, 504);
   const { p, ask, log, dir } = await setup(t, [{ hang: true }], { maxConcurrent: 1 });
   const both = [ask({}), ask({})];
-  while (!log().length) await new Promise((r) => setTimeout(r, 20));
+  await waitForRun(log);
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(log().length, 1);
   await p.dispose();
   assert.ok((await Promise.all(both)).every((r) => r.status >= 500));
-  assert.ok(fs.existsSync(path.join(dir, "stopped")));
+  assertStopped(dir);
+});
+
+test("rate limits pause queued work and return Retry-After without a background retry", async (t) => {
+  const now = Date.now;
+  t.after(() => { Date.now = now; });
+  const fixed = now();
+  Date.now = () => fixed;
+  const { ask, log } = await setup(t, [{ error: "rate_limited", retryAfter: 95 }, { answer: "ok" }], { maxConcurrent: 1 });
+  const results = await Promise.all([ask({}), ask({ stream: true })]);
+  for (const r of results) {
+    assert.equal(r.status, 429);
+    assert.equal(r.headers.get("retry-after"), "95");
+  }
+  Date.now = () => fixed + 90_000;
+  assert.equal((await ask({})).headers.get("Retry-After"), "5");
+  assert.equal(log().length, 1);
+  Date.now = () => fixed + 96_000;
+  assert.equal((await ask({})).status, 200);
+  assert.equal(log().length, 2);
+});
+
+test("expired sign-in, denied access or exhausted credits require a successful plugin sign-in", async (t) => {
+  for (const [error, status] of [["credentials_rejected", 401], ["not_enabled", 403], ["credits_exhausted", 402]]) {
+    const { p, ask, log } = await setup(t, [{ error }, { answer: "ok" }]);
+    assert.equal((await ask({})).status, status);
+    assert.equal((await ask({ stream: true })).status, status);
+    assert.equal(log().length, 1);
+    assert.equal((await (await p.auth.methods[0].authorize()).callback()).type, "success");
+    assert.equal((await ask({})).status, 200);
+  }
 });
 
 test("CLI errors keep their meaning, and stopOnCredits stops further sends only when set", async (t) => {
   for (const [code, status] of [["sign_in_required", 401], ["rate_limited", 429], ["credits_exhausted", 402]]) {
     const { ask, log } = await setup(t, [{ error: code }]);
-    assert.equal((await ask({ stream: true })).status, status);
+    const res = await ask({ stream: true });
+    assert.equal(res.status, status);
+    if (status === 429) assert.ok(Number(res.headers.get("retry-after")) > 0);
     assert.equal(log().length, 1);
   }
   const off = await setup(t, [{ answer: "ok" }]);
@@ -227,14 +371,16 @@ test("CLI errors keep their meaning, and stopOnCredits stops further sends only 
 
 test("sign-in, models and usage", async (t) => {
   const { p, dir, auth } = await setup(t, []);
-  const catalog = await p.provider.models();
+  const catalog = await listDefault(p);
   assert.deepEqual(Object.keys(catalog), ["m1"]);
   assert.equal(catalog.m1.limit.context, 1_000_000, "default context is 1M tokens");
   const sign = async () => (await p.auth.methods[0].authorize()).callback();
   assert.equal((await sign()).accountId, "a@b.c");
   const u = await p.auth.usage(auth);
   assert.equal(u.windows[0].display, "12.35");
-  assert.ok(u.windows.every((w) => w.aside));
+  assert.ok(u.windows[0].aside && u.windows[0].used == null);
+  assert.equal(u.windows[1].used, 100);
+  assert.equal(u.windows[1].aside, false);
   fs.writeFileSync(path.join(dir, "out"), "");
   assert.equal((await sign()).type, "failed");
   assert.equal((await p.auth.usage(auth)).signIn, "expired");
@@ -269,6 +415,86 @@ test("tool call parsing and schema validation", () => {
   assert.ok(readCalls('<tool_call>{"name":"rm","arguments":{}}</tool_call>', tools).broken);
   assert.ok(readCalls('<tool_call>{"name":"shell","arguments":{}}</tool_call>', tools).broken, "missing required argument");
   assert.equal(readCalls("a < b", tools).text, "a < b");
+});
+
+test("deduplication uses normalized nested JSON, preserving array order and the original argument layout", () => {
+  const tools = [{ name: "Edit", parameters: { properties: { count: { type: "integer" } } } }, { name: "Preview" }];
+  const block = (name, args) => `<tool_call>${JSON.stringify({ name, arguments: args })}</tool_call>`;
+  const data = { z: false, a: ["b", "c"] };
+  const first = block("Edit", { data, count: "2" });
+  const copy = block("Edit", { count: 2, data: { a: ["b", "c"], z: false } });
+  const other = block("Edit", { data: { ...data, a: ["c", "b"] }, count: 2 });
+  const batch = readCalls(first + copy + other + block("Preview", { data, count: 2 }), tools);
+  assert.deepEqual(batch.calls.map((c) => c.function.name), ["Edit", "Edit", "Preview"]);
+  assert.equal(batch.calls[0].function.arguments, JSON.stringify({ data, count: 2 }));
+  assert.deepEqual(JSON.parse(batch.calls[1].function.arguments).data.a, ["c", "b"]);
+});
+
+test("quoted Windows paths and thousands of literal closing tags stay inside one tool argument", () => {
+  const command = '"D:\\my project\\x.exe" ' + ' \\\\"</tool_call><tool_call>😀\r\n'.repeat(4000) + "\\";
+  const block = `<tool_call>${JSON.stringify({ name: "shell", arguments: { command } })}</tool_call>`;
+  const result = readCalls(block + CALL, [SHELL.function]);
+  assert.equal(result.calls.length, 2);
+  assert.equal(JSON.parse(result.calls[0].function.arguments).command, command);
+  assert.equal(result.text, "");
+  assert.ok(readCalls(CALL + "<tool_call>[]</tool_call>", [SHELL.function]).broken);
+});
+
+test("closed tool schemas reject unknown fields in a batch, including nested arrays", () => {
+  const params = { type: "object", additionalProperties: false, properties: {
+    path: { type: "string" }, edits: { type: "array", items: { type: "object", additionalProperties: false,
+      properties: { action: { const: "replace" }, value: { type: "string" } } } },
+  } };
+  const tools = [SHELL.function, { name: "Edit", parameters: params }];
+  for (const args of [{ filename: "a" }, { edits: [{ action: "delete" }] }, { edits: [{ val: "oops" }] }, JSON.parse('{"__proto__":{}}')]) {
+    const r = readCalls(CALL + `<tool_call>${JSON.stringify({ name: "Edit", arguments: args })}</tool_call>`, tools);
+    assert.equal(r.calls.length, 0);
+    assert.match(r.broken, /Edit:/);
+  }
+  assert.deepEqual(validate({ n: "42" }, { additionalProperties: { type: "integer" } }).args, { n: 42 });
+  assert.ok(validate(["true"], { type: "boolean" }).errors.length);
+  assert.ok(validate("1e999", { type: "number" }).errors.length);
+  assert.deepEqual(validate({ b: 1, a: 2 }, { enum: [{ a: 2, b: 1 }] }).errors, []);
+});
+
+test("unavailable and duplicate tools fail locally; serial and forced choices reach each turn", async (t) => {
+  const { ask, log, dir } = await setup(t, [{ answer: CALL }, { answer: CALL }]);
+  for (const body of [{ tool_choice: "required" }, { tool_choice: { function: { name: "missing" } }, tools: [SHELL] }, { tools: [SHELL, SHELL] }]) {
+    assert.equal((await ask(body)).status, 400);
+  }
+  assert.equal(log().length, 0);
+  assert.ok(!fs.existsSync(modelFile(dir)));
+  const body = { tools: [SHELL, { name: "other" }], tool_choice: { type: "function", function: { name: "shell" } }, parallel_tool_calls: false };
+  const first = (await (await ask(body)).json()).choices[0].message;
+  const again = await ask({ ...body, messages: [user("hi"), first, { role: "tool", tool_call_id: first.tool_calls[0].id, content: "R" }] });
+  assert.equal(again.status, 200);
+  assert.equal(resumedFrom(last(log)), "t0");
+  for (const { input } of log()) {
+    assert.match(input, /at most ONE tool call/);
+    assert.match(input, /MUST request the client tool shell and no other/);
+    assert.doesNotMatch(input, /independent calls together/);
+  }
+});
+
+test("buffered streams acknowledge generation early and expose only a verified tool batch", async (t) => {
+  const { ask, dir, log } = await setup(t, [{ grow: ["private draft <tool_call>"], hold: true, answer: CALL + "<tool_call>broken" }, { answer: CALL }]);
+  const stream = await within(5000, ask({ tools: [SHELL], stream: true }));
+  assert.notEqual(stream, "hung");
+  const reader = stream.body.getReader();
+  const first = new TextDecoder().decode((await reader.read()).value);
+  assert.match(first, /"role":"assistant"/);
+  assert.doesNotMatch(first, /private draft|tool_call/);
+  fs.writeFileSync(path.join(dir, "continue"), "");
+  let rest = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    rest += new TextDecoder().decode(value);
+  }
+  assert.doesNotMatch(rest, /private draft|broken|<tool_call>/);
+  assert.equal(rest.match(/"name":"shell"/g)?.length, 1);
+  assert.ok(rest.endsWith("data: [DONE]\n\n"));
+  assert.equal(log().length, 2);
 });
 
 test("lenient coercion fixes quoted primitives", () => {
@@ -310,6 +536,22 @@ test("response_format json_schema validates types", async (t) => {
   assert.equal((await (await no.ask({ response_format: fmt })).json()).error.code, "json_invalid");
 });
 
+test("structured output keeps literal tool examples while real tool requests still work", async (t) => {
+  const example = JSON.stringify({ example: CALL, link: "pplx://literal" });
+  const s = await setup(t, [{ answer: example }, { answer: "```json\n" + example + "\n```" }, { answer: CALL }]);
+  for (const opts of [
+    { response_format: { type: "json_object" } },
+    { response_format: { type: "json_schema", json_schema: { schema: { type: "object", required: ["example"] } } }, tools: [SHELL] },
+  ]) {
+    const m = (await (await s.ask(opts)).json()).choices[0].message;
+    assert.equal(m.content, example);
+    assert.equal(m.tool_calls, undefined);
+  }
+  const r = await s.ask({ response_format: { type: "json_object" }, tools: [SHELL], tool_choice: "required" });
+  assert.equal((await r.json()).choices[0].message.tool_calls[0].function.name, "shell");
+  assert.equal(s.log().length, 3);
+});
+
 test("a data-url image becomes an attachment and is announced as vision input", async (t) => {
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 7)]);
   const { ask, log } = await setup(t, [{ answer: "看到了" }]);
@@ -343,12 +585,92 @@ test("sessions survive a plugin reload", async (t) => {
   const s = await setup(t, [{ answer: "第一个回答，内容足够长可以区分不同对话，测试用。" }, { answer: "续上了" }]);
   await s.ask({ messages: [{ role: "user", content: "问题一" }] });
   await s.p.dispose();
-  const p2 = await plugin({}, { bin: path.join(s.dir, "fake.mjs"), modelCache: path.join(s.dir, "models.json"), runLog: path.join(s.dir, "runs.jsonl"), sessionStore: path.join(s.dir, "sessions.store"), pplxHome: s.dir, chargeCheckMs: 10 });
-  t.after(async () => p2.dispose());
-  const loader2 = await p2.auth.loader(s.auth);
-  const ask2 = (body) => loader2.fetch("https://x.invalid/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "问题一" }, { role: "assistant", content: "第一个回答，内容足够长可以区分不同对话，测试用。" }, { role: "user", content: "问题二" }], ...body }) });
-  assert.equal((await ask2({})).status, 200);
-  assert.ok(s.log()[1].args.includes("--resume"), "reloaded plugin still resumes");
+  const p2 = await plugin({}, fakeOptions(s.dir));
+  try {
+    const loader2 = await p2.auth.loader(s.auth);
+    const messages = [user("问题一"), bot("第一个回答，内容足够长可以区分不同对话，测试用。"), user("问题二")];
+    const res = await loader2.fetch("https://x.invalid/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "m1", messages }),
+    });
+    assert.equal(res.status, 200);
+    assert.ok(s.log()[1].args.includes("--resume"), "reloaded plugin still resumes");
+  } finally {
+    // Stop the second instance's background catalog refresh before setup removes its directory.
+    await p2.dispose();
+  }
+});
+
+test("large shared history is stored once, with independent scopes and taken sessions preserved across reloads", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-shared-")), storeFile = path.join(dir, "s.store");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const system = { role: "system", content: longText(5000) }, body = { messages: [system, user("hi")], tools: [SHELL] };
+  const store = createSessions({ storeFile });
+  for (const scope of ["left", "right"]) store.put("m1", body, bot(LONG), scope, [], { scope });
+  const raw = inflateSync(fs.readFileSync(storeFile)).toString("utf8");
+  assert.equal(raw.split("rule 4999:").length, 2);
+  assert.ok(!fs.readdirSync(dir).some((f) => f.endsWith(".tmp")));
+  const next = { ...body, messages: [...body.messages, bot(LONG), user("next")] };
+  const reloaded = () => createSessions({ storeFile });
+  assert.equal(reloaded().take("m1", next, "left").session.threadId, "left");
+  assert.equal(reloaded().take("m1", next, "left").miss, "already_taken");
+  assert.equal(reloaded().take("m1", next, "right").session.threadId, "right");
+});
+
+test("a failed local prompt build releases the previously reserved session", async (t) => {
+  const { ask, log } = await setup(t, [{ answer: LONG }, { answer: "ok" }]);
+  const start = [{ role: "system", content: longText(4000) }, user("hi")];
+  await ask({ messages: start });
+  const messages = [...start, bot(LONG), user("next")];
+  const largeName = "a".repeat(INLINE_CHARS + 1);
+  const bad = await ask({ messages, tools: [{ name: largeName }] });
+  assert.equal(bad.status, 400);
+  assert.equal((await ask({ messages })).status, 200);
+  assert.equal(log().length, 2);
+  assert.equal(resumedFrom(last(log)), "t0");
+});
+
+test("70 tool turns keep the right session through cache eviction and two plugin reloads", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-turns-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const messages = [{ role: "system", content: longText(2100) }, user("依次检查文件")];
+  const tools = [{ name: "Read", parameters: { type: "object", required: ["file_path", "offset"], additionalProperties: false,
+    properties: { file_path: { type: "string" }, offset: { type: "integer" } } } }];
+  const file = "D:\\项目 A\\中文.ts";
+  let runs = 0;
+  const cli = { async run({ text, files, resume }) {
+    const n = ++runs;
+    if (n === 1) {
+      assert.equal(resume, undefined);
+      assert.equal(files.length, 1);
+    } else {
+      assert.equal(resume, "thread-1");
+      assert.equal(files.length, 0);
+      assert.ok(text.includes(`tool result #${n - 1}END`));
+      assert.ok(!text.includes("rule 1000:") && !text.includes("CORRECTION"));
+    }
+    const prefix = files[0] ? `READ: ${files[0].marks.join(",")}\n` : "";
+    const call = (args) => `<tool_call>${JSON.stringify({ name: "Read", arguments: args })}</tool_call>`;
+    const answer = n > 70 ? "完成" : call({ file_path: file, offset: String(n) }) + call({ offset: n, file_path: file });
+    return { threadId: "thread-1", answer: prefix + answer };
+  } };
+  let chat;
+  const ids = new Set();
+  for (let i = 0; i <= 70; i++) {
+    if ([0, 32, 65].includes(i)) chat = createChat({ cli, models: async () => [{ id: "fixture", efforts: [] }],
+      limitOf: () => 2_000_000, sessionStore: path.join(dir, "store") });
+    const response = await chat({ model: "fixture", messages, tools }, undefined, "project-1");
+    const result = await response.json();
+    assert.equal(response.status, 200, `turn ${i + 1}: ${result.error?.message}`);
+    const message = result.choices[0].message;
+    if (i === 70) { assert.equal(message.content, "完成"); break; }
+    assert.equal(message.tool_calls.length, 1);
+    const [call] = message.tool_calls;
+    ids.add(call.id);
+    assert.deepEqual(JSON.parse(call.function.arguments), { file_path: file, offset: i + 1 });
+    messages.push(message, { role: "tool", tool_call_id: call.id, content: `tool result #${i + 1}END` });
+  }
+  assert.equal(ids.size, 70);
+  assert.equal(runs, 71);
 });
 
 test("parallel_tool_calls false still keeps the session", async (t) => {
@@ -540,7 +862,7 @@ test("missed turns: another reply, a removed message, a regenerated reply or a m
 
 async function leaveDuring(s, body) {
   const before = s.log().length, c = new AbortController(), going = s.ask(body, c.signal).catch(() => {});
-  while (s.log().length === before) await new Promise((r) => setTimeout(r, 20));
+  await waitForRun(s.log, before);
   await new Promise((r) => setTimeout(r, 200));
   c.abort();
   await going;
@@ -563,7 +885,7 @@ test("a turn that never left the queue leaves its session untouched", async (t) 
   await s.ask({ messages: [user("问题一")] });
   const next = { messages: [user("问题一"), bot(LONG), user("问题二")] };
   const block = new AbortController(), blocking = s.ask({ messages: [user("占位")] }, block.signal).catch(() => {});
-  while (s.log().length < 2) await new Promise((r) => setTimeout(r, 20));
+  await waitForRun(s.log, 1);
   const c = new AbortController(), queued = s.ask(next, c.signal).catch(() => {});
   await new Promise((r) => setTimeout(r, 100));
   c.abort(); await queued;
@@ -715,7 +1037,7 @@ test("a huge response_format schema also moves to the attachment, and the READ l
 
 test("contextChars opts into a higher measured context ceiling", async (t) => {
   const { p } = await setup(t, [], { contextChars: 4_500_000 });
-  assert.equal((await p.provider.models()).m1.limit.context, 2_250_000);
+  assert.equal((await listDefault(p)).m1.limit.context, 2_250_000);
 });
 
 const within = (ms, promise) => Promise.race([promise, new Promise((r) => setTimeout(r, ms, "hung"))]);
@@ -730,13 +1052,16 @@ test("a CLI that never exits after the finished turn doesn't hold the answer or 
 });
 
 test("a temp folder that can't be deleted neither fails the answer nor keeps the slot", async (t) => {
-  const { ask, log } = await setup(t, [{ answer: "done", lock: true }], { maxConcurrent: 1 });
+  const { ask, log, p } = await setup(t, [{ answer: "done" }], { maxConcurrent: 1 });
+  t.mock.method(fs.promises, "rm", async () => { throw Object.assign(new Error("locked"), { code: "EBUSY" }); });
   for (let i = 0; i < 2; i++) {
     const r = await within(4000, ask({}));
     assert.notEqual(r, "hung");
     assert.equal(r.status, 200);
   }
-  for (const l of log()) { fs.chmodSync(path.join(l.cwd, "l"), 0o700); fs.rmSync(path.dirname(l.cwd), { recursive: true, force: true }); }
+  assert.ok(log().every((l) => fs.existsSync(l.cwd)));
+  await p.dispose();
+  assert.ok(log().every((l) => !fs.existsSync(l.cwd)));
 });
 
 test("a JSON line that isn't an event is skipped", async (t) => {
@@ -753,12 +1078,12 @@ test("nothing is accepted from a session that never said where it runs", async (
 test("the host process exiting mid-run leaves no prompt behind in the temp folder", async (t) => {
   const { dir, log } = await setup(t, [{ hang: true }]);
   const host = path.join(dir, "host.mjs");
-  fs.writeFileSync(host, `import plugin from ${JSON.stringify(path.resolve("index.mjs"))}; import fs from "node:fs";
-const dir = ${JSON.stringify(dir)}, p = await plugin({}, { bin: dir + "/fake.mjs", modelCache: dir + "/m", runLog: dir + "/r", sessionStore: dir + "/s" });
-const f = (await p.auth.loader(async () => ({ type: "oauth", source: "perplexity-cli" }))).fetch;
+  fs.writeFileSync(host, `import plugin from ${JSON.stringify(new URL("./index.mjs", import.meta.url).href)}; import fs from "node:fs";
+const dir = ${JSON.stringify(dir)}, p = await plugin({}, ${JSON.stringify(fakeOptions(dir))});
+const f = (await p.auth.loader(async () => (${JSON.stringify(legacyAuth)}))).fetch;
 f("https://x.invalid/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }] }) });
 setInterval(() => { if (fs.existsSync(dir + "/log.jsonl")) process.exit(); }, 20);`);
-  await new Promise((r) => spawn(process.execPath, [host], { stdio: "ignore" }).once("close", r));
+  await new Promise((r) => spawn(process.execPath, [host], { stdio: "ignore", windowsHide: true, timeout: 10000 }).once("close", r));
   assert.ok(!fs.existsSync(path.dirname(log()[0].cwd)));
 });
 
@@ -898,7 +1223,7 @@ test("odd media: too many, odd types, parameters, HEIC, and files that aren't me
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-test-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, "secret"), "PASSWORD=x"); fs.writeFileSync(path.join(dir, "a.png"), PNG);
-  const file = (name, filename) => ({ type: "file", file: { url: new URL(`file://${dir}/${name}`).href, filename } });
+  const file = (name, filename) => ({ type: "file", file: { url: pathToFileURL(path.join(dir, name)).href, filename } });
   assert.equal((await media([file("secret", "a.pdf")])).media.length, 0, "a name doesn't make a local file a document");
   assert.equal((await media([file("a.png")])).media.length, 1);
   assert.match(tags(await media([pic("file:///dev/null")]))[0], /file_unreadable/);
@@ -906,7 +1231,7 @@ test("odd media: too many, odd types, parameters, HEIC, and files that aren't me
 
 test("a generated clip echoed back is a tag and an attachment, not megabytes of prompt; an oversized one is named", async (t) => {
   const bytes = Buffer.alloc(2_000_000, 7).toString("base64");
-  const { ask, log } = await setup(t, [{ answer: "clip made for you, here it is", asset: "clip.mp4", bytes }, { answer: "second reply" }, { answer: "third" }, { answer: "", asset: "big.mp4", bytes: Buffer.alloc(9e6, 1).toString("base64") }]);
+  const { ask, log } = await setup(t, [{ answer: "clip made for you, here it is", asset: "clip.mp4", bytes }, { answer: "second reply" }, { answer: "third" }, { answer: "", asset: "big.mp4", size: 9e6 }]);
   const one = await (await ask({ messages: [user("make a clip")] })).json(), m = one.choices[0].message;
   assert.ok(one.usage.completion_tokens < 1000, "file bytes aren't tokens");
   assert.equal((await ask({ messages: [user("make a clip"), m, user("next")] })).status, 200);
@@ -914,7 +1239,19 @@ test("a generated clip echoed back is a tag and an attachment, not megabytes of 
   assert.equal((await ask({ messages: [user("other start"), m, user("next")] })).status, 200);
   assert.match(log()[2].files[0][0], /^att-[0-9a-f]{8}\.mp4$/);
   assert.ok(log()[2].input.includes(`[video ${log()[2].files[0][0]}]`) && !log()[2].input.includes("base64,"));
-  assert.match((await (await ask({})).json()).choices[0].message.content, /big\.mp4/);
+  assert.match((await (await ask({})).json()).choices[0].message.content, /big\.mp4.*8\.6 MB/);
+});
+
+test("oversized generated files stay out of memory across multiple asset events", async (t) => {
+  const mb = 1024 * 1024;
+  const sizes = [9, 8, 5, 4, 1].map((n) => n * mb);
+  const { dir } = await setup(t, [{ answer: "ready", assets: sizes.map((size, i) => ({ asset: `asset${i}.mp4`, size })) }]);
+  const cli = createCli(fakeOptions(dir));
+  try {
+    const { assets } = await cli.run({ model: "m1", text: "test" });
+    assert.deepEqual(assets.map((a) => a.buf?.length ?? 0), [0, 8 * mb, 0, 4 * mb, 0]);
+    assert.deepEqual(assets.map((a) => a.skippedBytes ?? 0), [9 * mb, 0, 5 * mb, 0, mb]);
+  } finally { await cli.dispose(); }
 });
 
 test("a helper process that keeps the CLI's output open doesn't hold the answer, and a long answer stays whole", async (t) => {
@@ -968,7 +1305,7 @@ test("a prompt that only the reading guide pushes over the inline limit is still
 test("a chat turn doesn't wait for the model list when one is known from before", async (t) => {
   const { ask, dir } = await setup(t, [{ answer: "ok" }]);
   const bin = path.join(dir, "fake.mjs");
-  fs.writeFileSync(path.join(dir, "models.json"), JSON.stringify([{ id: "m1", name: "M1", efforts: ["medium"], defaultEffort: "medium" }]));
+  fs.writeFileSync(modelFile(dir), JSON.stringify([{ id: "m1", name: "M1", efforts: ["medium"], defaultEffort: "medium" }]));
   // the list only comes once the turn itself has started
   fs.writeFileSync(bin, fs.readFileSync(bin, "utf8").replace('if (args[1] === "models") {', 'if (args[1] === "models") { while (!fs.existsSync(dir + "/log.jsonl")) await new Promise((r) => setTimeout(r, 20));'));
   assert.equal((await ask({}, AbortSignal.timeout(10_000))).status, 200);
@@ -1152,13 +1489,19 @@ test("a READ line given again on a turn that didn't ask for it never reaches the
 });
 
 test("a CLI that could not start leaves the session for the next try", async (t) => {
-  const { ask, log, dir } = await setup(t, [{ answer: R1 }, { answer: "ok" }]), bin = path.join(dir, "fake.mjs");
+  const { ask, log, dir, auth, p } = await setup(t, [{ answer: R1 }, { answer: "ok" }]);
   await ask({ messages: [user("问题一")] });
-  fs.renameSync(bin, `${bin}.away`);
-  const next = { messages: [user("问题一"), bot(R1), user("问题二")] };
-  assert.equal((await (await ask(next)).json()).error.code, "cli_missing");
-  fs.renameSync(`${bin}.away`, bin);
-  await ask(next);
+  await p.dispose();
+  const next = { model: "m1", messages: [user("问题一"), bot(R1), user("问题二")] };
+  const retry = async (bin) => {
+    const reloaded = await plugin({}, { ...fakeOptions(dir), bin });
+    try {
+      const loader = await reloaded.auth.loader(auth);
+      return await loader.fetch("https://x.invalid/v1/chat/completions", { method: "POST", body: JSON.stringify(next) });
+    } finally { await reloaded.dispose(); }
+  };
+  assert.equal((await (await retry(path.join(dir, "missing.exe"))).json()).error.code, "cli_missing");
+  assert.equal((await retry(process.execPath)).status, 200);
   assert.ok(log()[1].args.includes("--resume"));
 });
 
@@ -1171,7 +1514,7 @@ test("naming another format's tag beside a real call is fine, using it is not", 
 
 test("model list: a new model works at once, a removed one goes, a damaged cache is ignored", async (t) => {
   const { ask, dir, p } = await setup(t, [{ answer: "ok" }]), bin = path.join(dir, "fake.mjs");
-  await p.provider.models();
+  await listDefault(p);
   fs.writeFileSync(bin, fs.readFileSync(bin, "utf8").replace('model: "m1"', 'model: "m2"'));
   const now = Date.now;
   t.after(() => { Date.now = now; });
@@ -1180,11 +1523,11 @@ test("model list: a new model works at once, a removed one goes, a damaged cache
   assert.equal((await ask({ model: "m1" })).status, 404);
   for (const bad of [[null], [{ id: "m1" }], {}, []]) {
     const s = await setup(t, [{ answer: "ok" }]);
-    fs.writeFileSync(path.join(s.dir, "models.json"), JSON.stringify(bad));
+    fs.writeFileSync(modelFile(s.dir), JSON.stringify(bad));
     assert.equal((await s.ask({})).status, 200, JSON.stringify(bad));
   }
   const s = await setup(t, [{ answer: "ok" }]);
-  fs.writeFileSync(path.join(s.dir, "models.json"), JSON.stringify([{ id: "old", efforts: [] }]));
+  fs.writeFileSync(modelFile(s.dir), JSON.stringify([{ id: "old", efforts: [] }]));
   await s.ask({ model: "old" });
   await new Promise((r) => setTimeout(r, 500));
   assert.equal((await s.ask({ model: "old" })).status, 404);
@@ -1297,4 +1640,857 @@ test("a repeated READ line goes with its last comma and the blank line after it"
     const all = await events(await ask({ stream: true, messages: [user(long), bot(first), user("next")] }));
     assert.deepEqual([all.map((e) => e.choices?.[0]?.delta.content ?? "").join(""), all.find((e) => e.error)], ["real", undefined], JSON.stringify(line));
   }
+});
+
+test("Claude Code path escapes trigger one correction; source code and literal links survive", async (t) => {
+  const tools = [{ name: "Edit", input_schema: { type: "object", required: ["file_path", "old_string", "new_string"],
+    properties: { file_path: { type: "string" }, old_string: { type: "string", minLength: 1 }, new_string: { type: "string" } } } }];
+  const good = { file_path: "D:\\temp\\notes.ts", old_string: "a", new_string: '\tlink = "pplx://test/example";\r\n' };
+  const block = (args) => `<tool_call>${JSON.stringify({ name: "Edit", arguments: args })}</tool_call>`;
+  const s = await setup(t, [{ answer: block({ ...good, file_path: "D:\temp\notes.ts" }) },
+    { answer: `See [note](pplx://internal/1).\n${block(good)}` }]);
+  const m = (await (await s.ask({ tools })).json()).choices[0].message;
+  assert.equal(m.content, "See note.");
+  assert.deepEqual(JSON.parse(m.tool_calls[0].function.arguments), good);
+  assert.equal(s.log().length, 2);
+  assert.match(s.log()[1].input, /Edit\.file_path.*double Windows backslashes/);
+  const json = await setup(t, [{ answer: '{"link":"pplx://literal/1"}' }]);
+  const r = await json.ask({ response_format: { type: "json_object" } });
+  assert.equal(JSON.parse((await r.json()).choices[0].message.content).link, "pplx://literal/1");
+});
+
+test("tool bounds check Unicode, batch sizes, Read offsets and Bash timeouts after conversion", () => {
+  assert.deepEqual(validate("😀", { minLength: 1, maxLength: 1 }).errors, []);
+  assert.ok(validate("", { minLength: 1 }).errors.length);
+  assert.ok(validate([], { minItems: 1 }).errors.length);
+  assert.ok(validate([1, 2], { maxItems: 1 }).errors.length);
+  const tools = [{ name: "Bash", parameters: { properties: { timeout: { type: "integer", exclusiveMinimum: 0, maximum: 600000 } } } },
+    { name: "Read", parameters: { properties: { offset: { type: "integer", minimum: 0, exclusiveMaximum: 10 } } } }];
+  const call = (name, args) => `<tool_call>${JSON.stringify({ name, arguments: args })}</tool_call>`;
+  const valid = call("Read", { offset: "0" });
+  assert.equal(readCalls(valid + call("Bash", { timeout: "600000" }), tools).calls.length, 2);
+  for (const invalid of [call("Read", { offset: -1 }), call("Read", { offset: "10" }), call("Bash", { timeout: 0 }), call("Bash", { timeout: 600001 })]) {
+    const result = readCalls(valid + invalid, tools);
+    assert.ok(result.broken);
+    assert.equal(result.calls.length, 0);
+  }
+});
+
+test("parallel Read results are labelled by request order even on resume and after history replay", async (t) => {
+  const tools = [{ name: "Read" }];
+  const block = (file_path) => `<tool_call>${JSON.stringify({ name: "Read", arguments: { file_path } })}</tool_call>`;
+  const { ask, log } = await setup(t, [{ answer: block("a.txt") + block("b.txt") }, { answer: "ok" }]);
+  const m = (await (await ask({ tools })).json()).choices[0].message;
+  const tool = (i, content) => ({ role: "tool", tool_call_id: m.tool_calls[i].id, content });
+  const messages = [user("hi"), m, tool(1, "BETA"), tool(0, "ALPHA")];
+  assert.equal((await ask({ messages, tools })).status, 200);
+  assert.equal(resumedFrom(log()[1]), "t0");
+  for (const text of [log()[1].input, build({ messages, tools }, { maxChars: 100000 }).text]) {
+    assert.match(text, /Read \(call 2 of 2\).*\nBETA[\s\S]*Read \(call 1 of 2\).*\nALPHA/);
+  }
+});
+
+test("official Magpie session hook scopes identical histories and leaves unrelated providers alone", async (t) => {
+  const { p, log, ask } = await setup(t, [{ answer: LONG }, { answer: "ok" }]);
+  const headers = async (sessionID, providerID = "perplexity-cli") => {
+    const output = { headers: {} };
+    await p["chat.headers"]({ sessionID, model: { providerID } }, output);
+    return output.headers;
+  };
+  const a = await headers("host private 会话 A"), b = await headers("host private 会话 B");
+  assert.deepEqual(await headers("foo", "another"), {});
+  assert.deepEqual(await headers(""), {});
+  assert.notDeepEqual(a, b);
+  assert.ok(!JSON.stringify(a).includes("private"));
+  const next = { messages: [user("hi"), bot(LONG), user("next")] };
+  await ask({}, undefined, a);
+  await ask(next, undefined, b);
+  await ask(next, undefined, { ...a, "x-magpie-caller-agent": "other" });
+  await ask(next, undefined, a);
+  assert.deepEqual(log().map(resumedFrom), [null, null, null, "t0"]);
+  assert.ok(log().every((l) => !l.input.includes("host private")));
+});
+
+test("backlogged subagents take turns, preserve FIFO and remove cancelled requests", async () => {
+  const q = createQueue({ limit: 1, maxQueued: 5, queueMs: 5000 });
+  await q.acquire("a");
+  const order = [], abort = new AbortController();
+  const enter = async (scope, id, signal) => { await q.acquire(scope, signal); order.push(id); q.release(); };
+  const pending = [enter("a", "a1"), enter("a", "a2"), enter("b", "b1"), enter("b", "b2")];
+  const cancelled = enter("d", "d", abort.signal);
+  await assert.rejects(enter("c", "full"), { code: "busy" });
+  abort.abort();
+  await assert.rejects(cancelled, { code: "client_closed" });
+  pending.push(enter("c", "c1"));
+  q.release();
+  await Promise.all(pending);
+  assert.deepEqual(order, ["b1", "a1", "c1", "b2", "a2"]);
+  q.close();
+  await assert.rejects(enter("a", "closed"), { code: "shutting_down" });
+});
+
+test("queue timeout and a zero backlog cap never start extra CLI processes", async (t) => {
+  for (const opts of [{ maxQueued: 0 }, { queueMs: 30 }]) {
+    const s = await setup(t, [{ hang: true }], { ...opts, maxConcurrent: 1 });
+    const c = new AbortController(), first = s.ask({}, c.signal);
+    await waitForRun(s.log);
+    const r = await s.ask({});
+    assert.equal(r.status, 429);
+    assert.equal((await r.json()).error.code, "busy");
+    assert.equal(s.log().length, 1);
+    c.abort();
+    await first;
+  }
+});
+
+test("credit protection holds queued turns and automatic corrections until usage is known", async (t) => {
+  for (const paid of [true, false]) {
+    const s = await setup(t, [{ answer: "first" }, { answer: "next" }], { stopOnCredits: true, maxConcurrent: 2 });
+    if (paid) fs.writeFileSync(path.join(s.dir, "paid"), "");
+    const [a, b] = await Promise.all([s.ask({}), s.ask({})]);
+    assert.deepEqual([a.status, b.status].sort(), [200, paid ? 402 : 200]);
+    assert.equal(s.log().length, paid ? 1 : 2);
+    assert.match(fs.readFileSync(path.join(s.dir, "session.log"), "utf8"), /session usage t0/);
+  }
+  const fix = await setup(t, [{ answer: "<tool_call>bad" }, { answer: CALL }], { stopOnCredits: true });
+  fs.writeFileSync(path.join(fix.dir, "paid"), "");
+  const res = await fix.ask({ tools: [SHELL] });
+  assert.equal((await res.json()).error.code, "credits_spent");
+  assert.equal(fix.log().length, 1);
+});
+
+test("an unreadable usage result pauses an opted-in account, without delaying the finished reply", async (t) => {
+  const s = await setup(t, [{ answer: "done" }], { stopOnCredits: true });
+  const file = path.join(s.dir, "fake.mjs");
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("say({ credits:", "say({ unknown:"));
+  assert.equal((await s.ask({})).status, 200);
+  assert.equal((await (await s.ask({})).json()).error.code, "credits_unverified");
+  assert.equal(s.log().length, 1);
+});
+
+test("an aborted cold lookup detaches immediately and the other caller can finish", async () => {
+  let resolve, runs = 0;
+  const list = new Promise((done) => { resolve = done; });
+  const chat = createChat({ models: () => list, limitOf: () => 10000, cli: { async run() { runs++; return { answer: "ok" }; } } });
+  const body = { model: "m1", messages: [user("hello")] };
+  const c = new AbortController(), first = chat(body, c.signal), second = chat(body);
+  c.abort();
+  assert.equal((await within(1000, first)).status, 499);
+  resolve([{ id: "m1", efforts: [] }]);
+  assert.equal((await second).status, 200);
+  assert.equal(runs, 1);
+});
+
+test("a reply that already streamed text is never silently re-run after a bad tool block", async (t) => {
+  const bad = CALL.replaceAll("tool_call", "Tool_Call");
+  const s = await setup(t, [{ grow: ["visible <To", `visible ${bad}`], answer: `visible ${bad}` }, { answer: "different" }]);
+  const chunks = await events(await s.ask({ stream: true }));
+  assert.equal(chunks.map((c) => c.choices?.[0].delta.content ?? "").join(""), "visible");
+  assert.equal(chunks.at(-1).error.code, "tool_call_unreadable");
+  assert.equal(s.log().length, 1);
+});
+
+test("a native read starts a buffered stream without exposing attachment contents", async (t) => {
+  const reading = { type: "item.started", item: { kind: "step", tool_name: "read", detail: [{ kind: "note", text: "context-01.txt" }] } };
+  const s = await setup(t, [{ events: [reading], hold: true, answer: "完成" }]);
+  const opened = await within(5000, s.ask({ stream: true, messages: [user(longText(3000))] }));
+  assert.notEqual(opened, "hung");
+  fs.writeFileSync(path.join(s.dir, "continue"), "");
+  const chunks = await events(opened);
+  assert.equal(chunks[0].choices[0].delta.role, "assistant");
+  assert.equal(chunks.map((c) => c.choices[0].delta.content ?? "").join(""), "完成");
+  assert.doesNotMatch(JSON.stringify(chunks), /READ:|rule 1000:|context-01/);
+});
+
+test("disposing during a pending credit check cancels the timer and releases queued callers", async (t) => {
+  const s = await setup(t, [{ answer: "ok" }], { stopOnCredits: true, chargeCheckMs: 60000 });
+  assert.equal((await s.ask({})).status, 200);
+  const queued = s.ask({});
+  await new Promise((r) => setImmediate(r));
+  await s.p.dispose();
+  assert.equal((await queued).status, 503);
+  assert.equal(s.log().length, 1);
+  assert.ok(!fs.existsSync(path.join(s.dir, "session.log")));
+});
+
+test("the v0.4 dictionary cache migrates on write without losing the claimed thread", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-upgrade-")), storeFile = path.join(dir, "s.store");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const record = { threadId: "thread-4", key: "m1", at: Date.now(), names: [], system: 0, tools: 1,
+    msgs: [{ role: "user", id: null, calls: 1, text: 2 }, { role: "assistant", id: null, calls: 1, text: 3 }] };
+  fs.writeFileSync(storeFile, deflateSync(JSON.stringify({ version: 2, strings: ["", "[]", "hi", LONG], sessions: [record] })));
+  const body = { messages: [user("hi"), bot(LONG), user("go")] };
+  assert.equal(createSessions({ storeFile }).take("m1", body).session.threadId, "thread-4");
+  assert.equal(JSON.parse(inflateSync(fs.readFileSync(storeFile))).version, 3);
+  assert.equal(createSessions({ storeFile }).take("m1", body).miss, "already_taken");
+});
+
+function round(n, { name = "Read", file = "a.ts", value = "same content", parallel = false } = {}) {
+  const make = (id, file_path) => ({ id, type: "function", function: {
+    name, arguments: JSON.stringify(n % 2 ? { file_path, offset: 0 } : { offset: 0, file_path }),
+  } });
+  const calls = [make(`a${n}`, file)];
+  if (parallel) calls.push(make(`b${n}`, "b.ts"));
+  const results = calls.map(({ id }, i) => ({ role: "tool", tool_call_id: id, content: i ? "other" : value }));
+  return [{ role: "assistant", content: null, tool_calls: calls }, ...(n % 2 ? results.reverse() : results)];
+}
+
+test("loop detector needs complete consecutive batches with matching arguments and results", () => {
+  const both = { parallel: true };
+  const tools = [{ name: "Read" }, { name: "Bash" }];
+  const count = (...messages) => repeatCount([user("start"), ...messages.flat()], tools, 4);
+  assert.equal(count(round(1, both), round(2, both)), 2);
+  assert.equal(count(round(1, both), round(2, both).slice(0, 2)), 0);
+  assert.equal(count(round(1), round(2, { value: "changed" })), 1);
+  assert.equal(count(round(1), round(2, { file: "changed.ts" })), 1);
+  assert.equal(count(round(1), user("again"), round(2)), 1);
+  assert.equal(count(round(1), bot("done"), round(2)), 1);
+  assert.equal(count(round(1), round(2, { name: "Bash" })), 0);
+  assert.equal(count(round(1), round(2), round(3), round(4), round(5)), 4);
+  const mismatch = round(1, both);
+  mismatch[1].tool_call_id = mismatch[2].tool_call_id;
+  assert.equal(count(mismatch), 0);
+  const bash = [1, 2, 3].flatMap((n) => round(n, { name: "Bash" }));
+  assert.equal(repeatCount(bash, tools, 3, ["Bash"]), 3);
+  assert.equal(repeatCount(bash, tools, 0, ["Bash"]), 0);
+});
+
+test("a stuck Read warns before a local pause; fresh instructions can resume the same thread", async (t) => {
+  const tools = [{ name: "Read" }], messages = [user("inspect")];
+  const call = '<tool_call>{"name":"Read","arguments":{"file_path":"a.ts"}}</tool_call>';
+  const s = await setup(t, [{ answer: call }]);
+  for (let i = 0; i < 4; i++) {
+    const r = await s.ask({ messages, tools });
+    const reply = (await r.json()).choices[0].message;
+    messages.push(reply, { role: "tool", tool_call_id: reply.tool_calls[0].id, content: "unchanged" });
+    assert.equal(s.log()[i].input.includes("LOOP WARNING"), i >= 2);
+  }
+  for (const stream of [false, true]) {
+    const blocked = await s.ask({ messages, tools, stream });
+    assert.equal(blocked.status, 400);
+    assert.equal((await blocked.json()).error.code, "tool_loop");
+    assert.equal(s.log().length, 4);
+    assert.equal(runsOf(s.dir).at(-1).delivery, "tool_loop");
+  }
+  messages.push(user("I changed it. Read again."));
+  assert.equal((await s.ask({ messages, tools })).status, 200);
+  assert.equal(resumedFrom(last(s.log)), "t3");
+  assert.doesNotMatch(last(s.log).input, /LOOP WARNING/);
+});
+
+test("loop settings cover chosen tools and can disable the guard before model discovery", async (t) => {
+  const messages = [user("run"), ...[1, 2, 3].flatMap((n) => round(n, { name: "Bash" }))];
+  const tools = [{ name: "Bash" }];
+  const s = await setup(t, [{ answer: "unused" }], { loopTools: ["Bash"], loopLimit: 3 });
+  assert.equal((await (await s.ask({ messages, tools })).json()).error.code, "tool_loop");
+  assert.equal(fs.existsSync(modelFile(s.dir)), false);
+  for (const options of [{}, { loopTools: ["Bash"], loopLimit: 0 }]) {
+    const ok = await setup(t, [{ answer: "done" }], options);
+    assert.equal((await ok.ask({ messages, tools })).status, 200);
+    assert.doesNotMatch(ok.log()[0].input, /LOOP WARNING/);
+  }
+});
+
+test("20 turns reuse the same local attachment, invalidate changed files and keep session caches separate", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-image-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "中文 图片.png"), url = pathToFileURL(file).href;
+  fs.writeFileSync(file, PNG);
+  const original = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", function (p, ...args) {
+    if (typeof p === "string" && path.resolve(p) === path.resolve(file)) reads++;
+    return original.call(fs, p, ...args);
+  });
+  const sent = [], logs = [];
+  const cli = { async run({ files, resume }) {
+    sent.push({ names: files.map((f) => f.name), resume });
+    return { answer: `A long enough answer for response ${sent.length}`, threadId: "mock" };
+  } };
+  const chat = createChat({ cli, models: async () => [{ id: "m", efforts: [] }], limitOf: () => 100000, onRun: (r) => logs.push(r) });
+  const messages = [user([pic(url)])];
+  for (let i = 0; i < 20; i++) {
+    const answer = await chat({ model: "m", messages }, undefined, "private A");
+    messages.push((await answer.json()).choices[0].message, user(`next ${i}`));
+  }
+  assert.equal(reads, 1);
+  assert.equal(sent.filter((s) => s.names.length).length, 1);
+  assert.equal(sent.filter((s) => s.resume === "mock").length, 19);
+  assert.equal(logs.filter((r) => r.mediaHits === 1).length, 19);
+  assert.ok(!JSON.stringify(logs).includes("private A"));
+  const send = (scope) => chat({ model: "m", messages: [user([pic(url)])] }, undefined, scope);
+  await send("private B");
+  assert.equal(reads, 2);
+  fs.writeFileSync(file, Buffer.concat([PNG.subarray(0, -1), Buffer.from([9])]));
+  fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
+  await send("private A");
+  assert.equal(reads, 3);
+  assert.notEqual(sent.at(-1).names[0], sent[0].names[0]);
+  fs.unlinkSync(file);
+  await send("private A");
+  assert.deepEqual(sent.at(-1).names, []);
+});
+
+test("media cache enforces its byte budget, expiry, explicit clearing and disabled mode", async (t) => {
+  const native = Date.now;
+  t.after(() => { Date.now = native; });
+  const options = { scope: "a", cache: createMediaCache(PNG.length), stats: { mediaHits: 0 } };
+  const get = (n) => media([inline(Buffer.concat([PNG.subarray(0, -1), Buffer.from([n])]))], options);
+  await get(1); await get(1);
+  assert.equal(options.stats.mediaHits, 1);
+  await get(2); await get(1);
+  assert.equal(options.stats.mediaHits, 1);
+  Date.now = () => native() + 301000;
+  await get(1);
+  options.cache.clear();
+  await get(1);
+  options.cache = createMediaCache(0);
+  await get(1); await get(1);
+  assert.equal(options.stats.mediaHits, 1);
+});
+
+test("media downloads recheck addresses on transient failure and never cache remote responses", async (t) => {
+  const { hits, url } = await site(t, (q, s) => {
+    if (q.url === "/reset" && hits.length === 1) return q.socket.destroy();
+    if (q.url === "/denied") return s.writeHead(403).end();
+    if (q.url === "/limited") return s.writeHead(429).end();
+    s.end(PNG);
+  });
+  let checks = 0;
+  const opts = { allow: async () => { checks++; return ["127.0.0.1"]; }, scope: "s",
+    stats: { mediaRetries: 0 }, cache: createMediaCache() };
+  const get = (route) => media([pic(url + route)], opts);
+  assert.equal((await get("/reset")).media.length, 1);
+  assert.equal(checks, 2);
+  assert.equal(opts.stats.mediaRetries, 1);
+  await get("/reset");
+  for (const route of ["/denied", "/limited"]) assert.equal((await get(route)).media.length, 0);
+  assert.deepEqual(hits, ["/reset", "/reset", "/reset", "/denied", "/limited"]);
+  opts.allow = async () => {
+    if (++checks === 6) throw Object.assign(Error(), { code: "EAI_AGAIN" });
+    return null;
+  };
+  assert.match(tags(await get("/never"))[0], /private_address/);
+  assert.equal(checks, 7);
+  assert.equal(hits.length, 5);
+});
+
+test("a stalled media DNS check detaches on cancellation without starting curl", async (t) => {
+  const { hits, url } = await site(t, (q, s) => s.end(PNG));
+  const c = new AbortController();
+  const pending = media([pic(url)], { signal: c.signal, allow: () => new Promise(() => {}) });
+  c.abort();
+  assert.notEqual(await within(1000, pending.catch(() => "cancelled")), "hung");
+  assert.deepEqual(hits, []);
+});
+
+function breakLookup(dir, code, permanent = false) {
+  const bin = path.join(dir, "fake.mjs");
+  fs.writeFileSync(bin, FAKE.replace('if (args[1] === "models") {', `if (args[1] === "models") {
+    const count = dir + "/lookups";
+    fs.appendFileSync(count, "x");
+    if (${permanent} || fs.statSync(count).size === 1) {
+      say({ error: { code: ${JSON.stringify(code)} } });
+      process.exit(1);
+    }`));
+  return () => fs.readFileSync(path.join(dir, "lookups"), "utf8").length;
+}
+
+test("one shared catalog retry for a temporary network failure, never for authentication or rate limits", async (t) => {
+  const s = await setup(t, [{ answer: "ok" }]);
+  const counter = breakLookup(s.dir, "network_error");
+  const [a, b] = await Promise.all([listDefault(s.p), listDefault(s.p)]);
+  assert.ok(a.m1 && b.m1);
+  assert.equal(counter(), 2);
+  for (const [code, tries] of [["service_unavailable", 2], ["credentials_rejected", 1], ["rate_limited", 1], ["credits_exhausted", 1]]) {
+    const failing = await setup(t, [{ answer: "unused" }]);
+    const calls = breakLookup(failing.dir, code, true);
+    await assert.rejects(listDefault(failing.p), { code });
+    assert.equal(calls(), tries);
+    assert.equal(failing.log().length, 0);
+  }
+});
+
+test("an interrupted model turn is never retried, even with a shared read-only retry policy", async (t) => {
+  for (const code of ["network_error", "service_unavailable", "connection_error"]) {
+    const s = await setup(t, [{ error: code }, { answer: "never" }]);
+    const response = await s.ask({ tools: [SHELL] });
+    assert.equal((await response.json()).error.code, code);
+    assert.equal(s.log().length, 1);
+  }
+});
+
+test("failed remote stop suppresses automatic correction and cannot retry the stop", async (t) => {
+  const s = await setup(t, [{ events: [step("ignored")], hang: true }, { answer: "never" }]);
+  fs.writeFileSync(path.join(s.dir, "fake.mjs"), FAKE
+    .replace('say({ type: "turn.cancelled" });', "")
+    .replace('say({ credits: fs.existsSync(dir + "/paid") ? 2 : 0 });', 'say({ error: {code: "network_error"} });'));
+  const r = await s.ask({ tools: [SHELL] });
+  assert.equal((await r.json()).error.code, "stop_unconfirmed");
+  assert.equal(s.log().length, 1);
+  assert.equal(runsOf(s.dir)[0].remoteStop, "unconfirmed");
+  assert.equal(fs.readFileSync(path.join(s.dir, "session.log"), "utf8").trim().split("\n").length, 1);
+});
+
+test("unloading during read-only backoff cancels the pending retry", async (t) => {
+  const s = await setup(t, [{ answer: "unused" }]);
+  const count = breakLookup(s.dir, "network_error");
+  const pending = listDefault(s.p).catch((e) => e);
+  await waitForRun(() => fs.existsSync(path.join(s.dir, "lookups")) ? [true] : []);
+  await s.p.dispose();
+  assert.ok((await pending) instanceof Error);
+  assert.equal(count(), 1);
+});
+
+test("diagnostics distinguish early progress, validated tools, visible text and corrections", async (t) => {
+  const s = await setup(t, [
+    { grow: ["<tool_call>"], answer: "<tool_call>bad" }, { answer: CALL },
+    { grow: ["visible-secret"], answer: "visible-secret done" },
+  ]);
+  const first = await events(await s.ask({ tools: [SHELL], stream: true }));
+  assert.equal(first.at(-1).choices[0].finish_reason, "tool_calls");
+  await events(await s.ask({ stream: true }));
+  const entries = runsOf(s.dir), [retry, tool, text] = entries;
+  assert.deepEqual(entries.map((r) => r.attempt), [1, 2, 1]);
+  assert.equal(retry.delivery, "retry");
+  assert.equal(tool.toolCount, 1);
+  assert.equal(tool.firstVisibleMs, undefined);
+  assert.ok(tool.toolReadyMs >= tool.prepareMs && tool.totalMs >= tool.toolReadyMs);
+  assert.ok(text.totalMs >= text.firstVisibleMs && text.firstVisibleMs >= text.prepareMs);
+  assert.equal(text.toolReadyMs, undefined);
+  assert.doesNotMatch(JSON.stringify(entries), /visible-secret|uname|hostname|fake\.mjs/);
+});
+
+test("incremental history stays exact across in-place edits, swapped results and length limits", () => {
+  const store = createSessions(), stats = { historyHits: 0 };
+  const body = { messages: [{ role: "system", content: "rules" }, user("start"), ...round(1, { parallel: true }), user("now")] };
+  const check = () => {
+    const now = store.snapshot("m", body, [], "s", stats);
+    const cached = measure(body, Infinity, [], now), cold = measure(body, Infinity);
+    assert.deepEqual(cached.content, cold.content);
+    assert.equal(cached.chars, cold.content.reduce((n, section) => n + section.text.length, 0));
+    assert.throws(() => measure(body, cached.chars - 1, [], now), { code: "context_length_exceeded" });
+    store.put("m", body, null, "thread", [], { now, scope: "s" });
+  };
+  check(); check();
+  assert.equal(stats.historyHits, 5);
+  body.messages[2].tool_calls[0].function.arguments = '{"file_path":"other.ts"}';
+  body.messages[3].name = "renamed-longer-than-Read";
+  body.messages[4].content = " changed text  ";
+  check();
+  body.messages[2].tool_calls.reverse();
+  body.messages[3].content = "another change";
+  check();
+  const other = { historyHits: 0 };
+  store.snapshot("m", body, [], "other", other);
+  assert.equal(other.historyHits, 0);
+});
+
+test("shared disk prefixes survive reload and invalid references cannot claim another session", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-prefix-")), storeFile = path.join(dir, "store");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const s = createSessions({ storeFile });
+  const body = { messages: Array.from({ length: 35 }, (_, i) => user(`line ${i}`)) };
+  for (const scope of ["A", "B", "A", "B"]) {
+    const now = s.snapshot("m", body, [], scope);
+    s.put("m", body, bot(LONG), scope, [], { now, scope });
+    if (scope === "B") body.messages.push(user("new"));
+  }
+  const cache = JSON.parse(inflateSync(fs.readFileSync(storeFile)));
+  assert.equal(cache.version, 4);
+  assert.equal(cache.sessions[2].shared, 35);
+  cache.sessions[2].base = 1;
+  fs.writeFileSync(storeFile, deflateSync(JSON.stringify(cache)));
+  const reopened = createSessions({ storeFile });
+  const next = { messages: [...body.messages.slice(0, -1), bot(LONG), user("go")] };
+  assert.equal(reopened.take("m", next, "A").session, undefined);
+  assert.equal(reopened.take("m", next, "B").session.threadId, "B");
+});
+
+// Profile-aware fixture: each home has its own catalog, script, log and billing.
+const PROFILES = FAKE
+  .replace("const dir = path.dirname(process.argv[1])", "const root = path.dirname(process.argv[1]), dir = process.env.PPLX_HOME")
+  .replace('if (args[1] === "models")', `
+if (args[0] === "login") {
+  fs.writeFileSync(root + "/login.json", JSON.stringify({ dir, args, disabled: process.env.PERPLEXITY_CLI_DISABLE }));
+  console.log("private-login-url-and-secret");
+  if (fs.existsSync(root + "/login-fail")) process.exit(1);
+  if (fs.existsSync(root + "/login-hold")) await new Promise(() => setInterval(() => {}, 1000));
+  fs.writeFileSync(dir + "/email", "browser@example.invalid");
+  process.exit();
+}
+if (args[1] === "models" && fs.existsSync(dir + "/offline")) {
+  say({ error: { code: "offline" } }); process.exit(1);
+}
+if (args[1] === "models" && fs.existsSync(dir + "/extra")) {
+  say({ models: [{ model: "m1", efforts: ["low"] }, { model: "extra", efforts: [] }] }); process.exit();
+}
+if (args[1] === "models")`)
+  .replace('email: "a@b.c"', 'email: fs.existsSync(dir + "/email") ? fs.readFileSync(dir + "/email", "utf8") : "a@b.c"')
+  .replace('thread_id: "t" + n', 'thread_id: (fs.existsSync(dir + "/extra") ? "b" : "t") + n');
+
+async function twoProfiles(t, options = {}, script = [{ answer: R1 }]) {
+  const s = await setup(t, script, options);
+  fs.writeFileSync(path.join(s.dir, "fake.mjs"), PROFILES);
+  const home = path.join(s.dir, "工作 资料");
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, "email"), "other@example.invalid");
+  fs.writeFileSync(path.join(home, "extra"), "");
+  fs.writeFileSync(path.join(home, "script.json"), JSON.stringify([{ answer: R1 }]));
+  const authorize = async (method, inputs, account, signal) =>
+    (await s.p.auth.methods[method].authorize(inputs, { account })).callback(undefined, { signal });
+  const imported = await authorize(2, { home: `"${home}"` });
+  assert.equal(imported.type, "success", imported.error);
+  const b = { ...imported, type: "oauth" };
+  const send = async (auth, body = {}, signal) => {
+    const loader = await s.p.auth.loader(async () => auth);
+    return loader.fetch("https://x.invalid/v1/chat/completions", { method: "POST", signal,
+      body: JSON.stringify({ model: "m1", messages: [user("hi")], ...body }) });
+  };
+  const bLog = () => fs.existsSync(path.join(home, "log.jsonl"))
+    ? fs.readFileSync(path.join(home, "log.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
+  return { ...s, home, b, authorize, send, bLog };
+}
+
+test("profiles: browser login creates a private home; reauthentication checks the intended account", async (t) => {
+  const { p, dir, b, home, authorize } = await twoProfiles(t);
+  assert.equal(p.auth.single, false);
+  assert.equal(b.profileHome, fs.realpathSync.native(home));
+  assert.equal(b.accountId, "other@example.invalid");
+  assert.equal((await authorize(2, { home }, legacyAuth)).type, "failed");
+  assert.equal((await authorize(0, {}, b)).type, "failed");
+  assert.equal((await authorize(2, { home }, b)).type, "success");
+  assert.equal(p.auth.same(b, { ...b, accountId: b.accountId.toUpperCase() }), true);
+  assert.equal(p.auth.same(b, legacyAuth), false);
+  const login = await authorize(1);
+  assert.equal(login.accountId, "browser@example.invalid");
+  assert.equal(login.access + login.refresh, "");
+  assert.doesNotMatch(JSON.stringify(login), /secret/);
+  const run = JSON.parse(fs.readFileSync(path.join(dir, "login.json")));
+  assert.deepEqual(run.args, ["login", "--account-only", "--browser"]);
+  assert.doesNotMatch(run.disabled, /browser/);
+  assert.equal(run.dir, login.profileHome);
+  assert.equal(path.dirname(run.dir), fs.realpathSync.native(fakeOptions(dir).profilesDir));
+  assert.equal((await authorize(1, {}, b)).type, "failed");
+  assert.deepEqual(fs.readdirSync(fakeOptions(dir).profilesDir), [path.basename(run.dir)]);
+  assert.equal((await authorize(0)).accountId, "a@b.c");
+});
+
+test("profiles: failed, cancelled and unloaded browser logins remove only their new folders", async (t) => {
+  for (const action of ["fail", "abort", "unload"]) {
+    const { dir, home, p, authorize } = await twoProfiles(t);
+    fs.writeFileSync(path.join(dir, action === "fail" ? "login-fail" : "login-hold"), "");
+    const c = new AbortController(), waiting = authorize(1, {}, undefined, c.signal);
+    await waitForRun(() => fs.existsSync(path.join(dir, "login.json")) ? [true] : []);
+    if (action === "abort") c.abort();
+    if (action === "unload") await p.dispose();
+    const result = await waiting;
+    assert.equal(result.type, "failed");
+    assert.doesNotMatch(JSON.stringify(result), /private-login/);
+    assert.deepEqual(fs.readdirSync(fakeOptions(dir).profilesDir), []);
+    assert.ok(fs.existsSync(path.join(home, "email")));
+  }
+});
+
+test("profiles: invalid imports, missing homes or identities never fall through to the default", async (t) => {
+  const { p, dir, b, home, authorize, log, send } = await twoProfiles(t);
+  for (const value of ["", undefined, "relative", path.join(dir, "fake.mjs"), path.join(dir, "absent"), "\\\\server\\dir"]) {
+    assert.ok(p.auth.methods[2].prompts[0].validate(value));
+    assert.equal((await authorize(2, { home: value })).type, "failed");
+    assert.equal((await send({ ...b, profileHome: value })).status, 401);
+  }
+  assert.deepEqual(await p.provider.models(), {});
+  assert.equal((await send({ ...legacyAuth, accountId: "" })).status, 401);
+  fs.rmSync(home, { recursive: true });
+  assert.equal((await send(b)).status, 401);
+  assert.equal((await p.auth.usage(async () => b)).signIn, "expired");
+  assert.equal(log().length, 0);
+});
+
+test("profiles: cached models, efforts and refresh failures stay with the selected account", async (t) => {
+  const { p, dir, b, home, send } = await twoProfiles(t);
+  const [aList, bList] = await Promise.all([listDefault(p), p.provider.models({}, { auth: b })]);
+  assert.deepEqual(Object.keys(aList), ["m1"]);
+  assert.deepEqual(Object.keys(aList.m1.variants), ["low", "medium"]);
+  assert.deepEqual(Object.keys(bList), ["m1", "extra"]);
+  assert.deepEqual(Object.keys(bList.m1.variants), ["low"]);
+  assert.equal((await send(legacyAuth, { model: "extra" })).status, 404);
+  assert.equal((await send(b, { model: "extra" })).status, 200);
+  fs.writeFileSync(path.join(home, "offline"), "");
+  fs.writeFileSync(path.join(dir, "offline"), "");
+  await p.dispose();
+  const reload = await plugin({}, fakeOptions(dir));
+  try {
+    const a = await listDefault(reload), other = await reload.provider.models({}, { auth: b });
+    assert.ok(a[Symbol.for("magpie.fellBack")] && other[Symbol.for("magpie.fellBack")]);
+    assert.deepEqual(Object.keys(a), ["m1"]);
+    assert.deepEqual(Object.keys(other), ["m1", "extra"]);
+    fs.writeFileSync(path.join(home, "email"), "different@example.invalid");
+    await assert.rejects(reload.provider.models({}, { auth: b, refresh: true }), { signIn: "expired", code: "profile_mismatch" });
+  } finally { await reload.dispose(); }
+});
+
+test("profiles: the same chat on two accounts resumes only its own thread, including after reload", async (t) => {
+  const s = await twoProfiles(t);
+  const first = { messages: [user([inline(PNG), { type: "text", text: "hi" }])] };
+  await Promise.all([s.ask(first), s.send(s.b, first)]);
+  assert.deepEqual(runsOf(s.dir).map((r) => r.mediaHits), [0, 0]);
+  assert.equal(fs.readdirSync(s.dir).filter((f) => f.startsWith("sessions.store")).length, 2);
+  await s.p.dispose();
+  const p = await plugin({}, fakeOptions(s.dir));
+  try {
+    let current = s.b;
+    const loader = await p.auth.loader(async () => current);
+    for (current of [s.b, legacyAuth]) {
+      const response = await loader.fetch("https://x.invalid/v1/chat/completions", { method: "POST",
+        body: JSON.stringify({ model: "m1", messages: [...first.messages, bot(R1), user("go")] }) });
+      assert.equal(response.status, 200);
+    }
+    assert.deepEqual(s.log().map(resumedFrom), [null, "t0"]);
+    assert.deepEqual(s.bLog().map(resumedFrom), [null, "b0"]);
+    assert.doesNotMatch(JSON.stringify(runsOf(s.dir)), /@|工作 资料/);
+  } finally { await p.dispose(); }
+});
+
+test("profiles: an account changed during queueing cannot receive the prompt or return another user's usage", async (t) => {
+  const s = await twoProfiles(t, { maxConcurrent: 1 }, [{ hold: true, answer: "ok" }]);
+  await s.p.provider.models({}, { auth: s.b });
+  const active = s.ask({});
+  await waitForRun(s.log);
+  const waiting = s.send(s.b, { messages: [user("private")] });
+  await new Promise((r) => setTimeout(r, 50));
+  fs.writeFileSync(path.join(s.home, "email"), "switched@example.invalid");
+  fs.writeFileSync(path.join(s.dir, "continue"), "");
+  assert.equal((await active).status, 200);
+  const response = await waiting;
+  assert.equal(response.status, 401);
+  assert.equal((await response.json()).error.code, "profile_mismatch");
+  const usage = await s.p.auth.usage(async () => s.b);
+  assert.equal(usage.signIn, "expired");
+  assert.doesNotMatch(JSON.stringify(usage), /switched|private/);
+  assert.equal(s.bLog().length, 0);
+  assert.equal(s.log().length, 1);
+});
+
+test("profiles: global capacity, per-account cooldown, credit holds and re-login do not interfere", async (t) => {
+  const s = await twoProfiles(t, { maxConcurrent: 1, maxQueued: 0 }, [{ hold: true, answer: "ok" }]);
+  const active = s.ask({});
+  await waitForRun(s.log);
+  const full = await s.send(s.b);
+  assert.equal((await full.json()).error.code, "busy");
+  fs.writeFileSync(path.join(s.dir, "continue"), "");
+  assert.equal((await active).status, 200);
+  assert.equal((await s.send(s.b)).status, 200);
+  for (const [error, status] of [["rate_limited", 429], ["credentials_rejected", 401], ["credits_exhausted", 402]]) {
+    const u = await twoProfiles(t, {}, [{ error }, { answer: "ok" }]);
+    assert.equal((await u.ask({})).status, status);
+    assert.equal((await u.authorize(2, { home: u.home })).type, "success");
+    assert.equal((await u.send(u.b)).status, 200);
+    assert.equal((await u.ask({})).status, status);
+    assert.equal(u.log().length, 1);
+  }
+  const paid = await twoProfiles(t, { stopOnCredits: true });
+  fs.writeFileSync(path.join(paid.dir, "paid"), "");
+  assert.equal((await paid.ask({})).status, 200);
+  assert.equal((await paid.ask({})).status, 402);
+  assert.equal((await paid.send(paid.b)).status, 200);
+  assert.equal((await paid.authorize(0)).type, "success");
+  assert.equal((await paid.ask({})).status, 402);
+});
+
+test("profiles: a long credit check allows another account to run; disposal drains both queues", async (t) => {
+  const s = await twoProfiles(t, { stopOnCredits: true, chargeCheckMs: 60_000, maxConcurrent: 2 });
+  assert.equal((await s.ask({})).status, 200);
+  const pending = s.ask({});
+  const other = await s.send(s.b, {}, AbortSignal.timeout(5000));
+  assert.equal(other.status, 200);
+  const last = s.send(s.b);
+  await new Promise((r) => setImmediate(r));
+  await s.p.dispose();
+  assert.deepEqual((await Promise.all([pending, last])).map((r) => r.status), [503, 503]);
+  assert.equal(s.log().length, 1);
+  assert.equal(s.bLog().length, 1);
+});
+
+test("profiles: informational quota mode and missing usage never supply false routing data", async (t) => {
+  const s = await twoProfiles(t, { routeByUsage: false });
+  const usage = () => s.p.auth.usage(async () => s.b);
+  const known = await usage();
+  assert.ok(known.windows.every((w) => w.aside));
+  assert.equal(known.windows[1].used, 100);
+  fs.writeFileSync(path.join(s.dir, "fake.mjs"), PROFILES.replace("percent_used: 100", "percent_used: null"));
+  const missing = await usage();
+  assert.equal(missing.windows.length, 1);
+  assert.equal(missing.windows[0].used, undefined);
+});
+
+test("profiles: recheck before correction and billing; neither operation follows a changed email", async (t) => {
+  for (const billing of [false, true]) {
+    const s = await twoProfiles(t, { stopOnCredits: billing }, [{ answer: billing ? R1 : "<tool_call>bad", hold: true }]);
+    const first = s.ask({ tools: [SHELL] });
+    await waitForRun(s.log);
+    fs.writeFileSync(path.join(s.dir, "email"), "switched@example.invalid");
+    fs.writeFileSync(path.join(s.dir, "continue"), "");
+    const res = await first;
+    if (billing) {
+      assert.equal(res.status, 200);
+      assert.equal((await (await s.ask({})).json()).error.code, "credits_unverified");
+      assert.equal(fs.existsSync(path.join(s.dir, "session.log")), false);
+    } else {
+      assert.equal((await res.json()).error.code, "profile_mismatch");
+    }
+    assert.equal(s.log().length, 1);
+    assert.ok(runsOf(s.dir)[0].accountCheckMs >= 0);
+  }
+});
+
+// Deliberately unrelated IDs: no guessed "_fast" suffix can pass these tests.
+const speeds = [{ label: "Normal", model: "m1" }, { label: "Fast", model: "quick-v2" }, { label: "Ultrafast", model: "burst.1" }];
+const speedFixture = (dir, rows = speeds, src = FAKE) => fs.writeFileSync(path.join(dir, "fake.mjs"),
+  src.replace('label: "M1"', `label: "M1", speeds: ${JSON.stringify(rows)}`));
+const argOf = (run, name) => run.args.includes(name) ? run.args[run.args.indexOf(name) + 1] : null;
+const targetOf = (run) => argOf(run, "--model");
+
+test("speed: advertise native Magpie tiers independently of effort, keeping the base catalog by default", async (t) => {
+  const { p, dir, auth } = await setup(t, []);
+  speedFixture(dir);
+  const catalog = await listDefault(p);
+  assert.deepEqual(Object.keys(catalog), ["m1"]);
+  assert.deepEqual(Object.keys(catalog.m1.variants), ["low", "medium"]);
+  assert.equal(catalog.m1.fast, true);
+  assert.deepEqual(catalog.m1.serviceTiers, ["priority", "ultrafast"]);
+  const loader = await p.auth.loader(auth);
+  const api = await (await loader.fetch("https://x.invalid/v1/models")).json();
+  assert.deepEqual(api.data[0].service_tiers, catalog.m1.serviceTiers);
+  assert.doesNotMatch(fs.readFileSync(modelFile(dir), "utf8"), /quick-v2|burst\.1/);
+  speedFixture(dir, []);
+  const refreshed = await listDefault(p, true);
+  assert.equal(refreshed.m1.fast, false);
+  assert.deepEqual(refreshed.m1.serviceTiers, []);
+});
+
+test("speed: ignore malformed, duplicate, ambiguous and cross-model speed mappings", () => {
+  const fast = (model) => ({ label: "Fast", model });
+  for (const rows of [undefined, {}, [null, {}], [fast("--device")], [fast("m1")], [fast("m2")],
+    [fast("bad/path")], [fast("a"), fast("b")], [fast("x"), { model: "x", label: "Ultrafast" }],
+    [{ label: "Unknown", model: "x" }], [fast("shared")]]) {
+    const [model] = readCatalog([{ model: "m1", speeds: rows }, { model: "m2", speeds: [fast("shared")] }], true);
+    assert.deepEqual(model.targets, {});
+  }
+  assert.deepEqual(readCatalog([{ model: "single", speeds: [{ label: " FAST ", model: "quick" }] }])[0].targets, { priority: "quick" });
+});
+
+test("speed: normal default, priority and Claude speed map to CLI IDs while the public model stays unchanged", async (t) => {
+  const s = await setup(t, [{ answer: "ok" }]);
+  speedFixture(s.dir);
+  for (const opts of [{}, { service_tier: "auto" }, { service_tier: "standard_only" },
+    { speed: "fast", reasoning_effort: "low" }, { service_tier: "priority", reasoning: { effort: "medium" } }]) {
+    const res = await s.ask({ model: "perplexity-cli/m1", ...opts });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).model, "m1");
+  }
+  const stream = await events(await s.ask({ stream: true, service_tier: "ultrafast", reasoning_effort: "low" }));
+  assert.ok(stream.length && stream.every((e) => e.model === "m1"));
+  assert.deepEqual(s.log().map(targetOf), ["m1", "m1", "m1", "quick-v2", "quick-v2", "burst.1"]);
+  assert.deepEqual(s.log().map((r) => argOf(r, "--effort")), ["medium", "medium", "medium", "low", "medium", "low"]);
+  assert.deepEqual(runsOf(s.dir).map((r) => r.serviceTier), ["default", "default", "default", "priority", "priority", "ultrafast"]);
+});
+
+test("speed: unsupported, conflicting or unrecognized requests never send a model turn", async (t) => {
+  const s = await setup(t, [{ answer: "unused" }]);
+  speedFixture(s.dir, speeds.slice(0, 2));
+  for (const options of [{ service_tier: "gold" }, { speed: 1 }, { speed: "fast", service_tier: "default" },
+    { speed: "fast", service_tier: "ultrafast" }, { service_tier: "ultrafast" }]) {
+    const res = await s.ask({ stream: true, ...options });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error.code, /^(invalid|unsupported)_service_tier$/);
+  }
+  assert.equal((await s.ask({ model: "m1_fast" })).status, 404);
+  assert.equal((await s.ask({ model: "quick-v2" })).status, 404);
+  assert.equal(s.log().length, 0);
+});
+
+test("speed: optional named models work without a tier field and do not advertise nested upgrades", async (t) => {
+  const s = await setup(t, [{ answer: "yes" }], { showSpeedModels: true });
+  speedFixture(s.dir);
+  const list = await listDefault(s.p);
+  assert.deepEqual(Object.values(list).map((m) => m.name), ["M1", "M1 · Fast", "M1 · Ultrafast"]);
+  assert.deepEqual(list["quick-v2"].serviceTiers, []);
+  assert.deepEqual(list["burst.1"].variants, list.m1.variants);
+  const res = await s.ask({ model: "quick-v2", reasoning_effort: "low" });
+  assert.equal((await res.json()).model, "quick-v2");
+  assert.equal((await s.ask({ model: "burst.1", service_tier: "priority" })).status, 400);
+  assert.equal((await s.ask({ model: "burst.1" })).status, 200);
+  assert.deepEqual(s.log().map(targetOf), ["quick-v2", "burst.1"]);
+});
+
+test("speed: same tier resumes after reload; normal, fast, ultrafast and remapped targets cannot cross", async (t) => {
+  const s = await setup(t, [{ answer: R1 }]);
+  speedFixture(s.dir);
+  const messages = [user("one")];
+  await s.ask({ messages, speed: "fast" });
+  await s.p.dispose();
+  const p = await plugin({}, fakeOptions(s.dir));
+  try {
+    const loader = await p.auth.loader(s.auth);
+    const next = async (params) => {
+      messages.push(bot(R1), user(`Q${messages.length}`));
+      const res = await loader.fetch("https://x.invalid/v1/chat/completions", { method: "POST",
+        body: JSON.stringify({ model: "m1", messages, ...params }) });
+      assert.equal(res.status, 200);
+    };
+    await next({ service_tier: "priority" });
+    speedFixture(s.dir, [speeds[0], { label: "Fast", model: "changed" }, speeds[2]]);
+    await listDefault(p, true);
+    await next({ speed: "fast" });
+    await next({ service_tier: "ultrafast" });
+    await next({});
+    await next({ speed: "normal" });
+    assert.deepEqual(s.log().map(targetOf), ["quick-v2", null, "changed", "burst.1", "m1", null]);
+    assert.deepEqual(s.log().map(resumedFrom), [null, "t0", null, null, null, "t4"]);
+  } finally { await p.dispose(); }
+});
+
+test("speed: an automatic correction keeps the exact requested speed and tool protocol", async (t) => {
+  const s = await setup(t, [{ answer: "<tool_call>bad" }, { answer: CALL }]);
+  speedFixture(s.dir);
+  const res = await s.ask({ tools: [SHELL], service_tier: "priority", speed: "fast" });
+  assert.equal((await res.json()).choices[0].finish_reason, "tool_calls");
+  assert.deepEqual(s.log().map(targetOf), ["quick-v2", null]);
+  assert.equal(resumedFrom(s.log()[1]), "t0");
+  assert.ok(runsOf(s.dir).every((r) => r.serviceTier === "priority"));
+});
+
+test("speed: profile B cannot use A's speed targets; offline fallback cannot authorize a higher charge", async (t) => {
+  const s = await twoProfiles(t, { showSpeedModels: true });
+  speedFixture(s.dir, speeds, PROFILES);
+  const a = await listDefault(s.p), b = await s.p.provider.models({}, { auth: s.b });
+  assert.ok(a.m1.fast && !b.m1.fast);
+  assert.equal((await s.send(s.b, { speed: "fast" })).status, 400);
+  assert.equal((await s.send(s.b, { model: "quick-v2" })).status, 404);
+  assert.equal(s.bLog().length, 0);
+  fs.writeFileSync(path.join(s.dir, "offline"), "");
+  const offline = await listDefault(s.p, true);
+  assert.ok(offline[Symbol.for("magpie.fellBack")]);
+  assert.deepEqual(Object.keys(offline), ["m1"]);
+  assert.equal(offline.m1.fast, false);
+  assert.equal((await s.ask({ speed: "fast" })).status, 400);
+  assert.equal(s.log().length, 0);
+  assert.equal((await s.ask({})).status, 200);
+  assert.equal(targetOf(s.log()[0]), "m1");
+});
+
+test("speed: a removed entitlement cancels a queued upgrade without replaying at another speed", async (t) => {
+  const s = await setup(t, [{ hold: true, answer: "ok" }], { maxConcurrent: 1 });
+  speedFixture(s.dir);
+  const active = s.ask({});
+  await waitForRun(s.log);
+  const waiting = s.ask({ service_tier: "ultrafast" });
+  await new Promise((r) => setImmediate(r));
+  speedFixture(s.dir, []);
+  await listDefault(s.p, true);
+  fs.writeFileSync(path.join(s.dir, "continue"), "");
+  assert.equal((await active).status, 200);
+  assert.equal((await (await waiting).json()).error.code, "unsupported_service_tier");
+  assert.deepEqual(s.log().map(targetOf), ["m1"]);
 });
