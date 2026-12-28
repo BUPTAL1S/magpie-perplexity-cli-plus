@@ -75,9 +75,10 @@ magpie claude perplexity-cli/pplx_asi_gpt_6_2_sol
 点中止后可以留在当前 Claude 对话里，保持账号、模型、速度和推理强度不变，发送下一条指令。例如：「继续上次的任务，先检查已经完成的修改，避免重复执行。」中止不会撤销客户端已经执行的工具操作。
 
 - **恢复上一次完成的进度。** 如果有明确的 Magpie 会话标识和匹配的历史快照，插件会等待上一轮停止请求完成，核实账号，再用 `computer session show` 检查对应的云端会话。确认取消且模型和推理强度匹配后，续接原线程，并说明未完成的请求已作废，以客户端当前提供的消息和工具结果为准。v0.8 遗留的已用快照也会经过这项检查。
-- **区分 Claude 对话和云端线程。** 首轮就中止、快照超过一小时、切换账号或历史不再匹配时，下一条指令可能在同一 Claude 对话内重新建立云端线程并上传历史。云端仍在运行或未能确认停止时，请先核实状态，避免连续重发。
-- **等待时查看进度。** 默认每 15 秒在流式响应的思考区发送 `[Perplexity]` 状态，包括排队、核对账号、续接、等待云端、读取上下文和校验回答。部分客户端会折叠或隐藏思考区。提示不会拼进回答正文、工具参数或结构化 JSON。非流式请求没有实时提示。
-- **长时间无进展。** CLI 启动后，连续 180 秒没有新的会话启动事件、处理步骤或回答变化，插件就中断本地请求，有会话 ID 时向云端请求停止，返回 `idle_timeout`。保活信号和重复输出不会重置计时。高推理强度下也可能长时间没有可见事件，必要时调大 `idleTimeoutMs`。插件不会因超时自行重发提示词。
+- **区分 Claude 对话和云端线程。** 普通快照一小时内有效；有明确会话标识且记录了中止的快照，恢复期限延长到上次完成回答后两小时。首轮就中止、快照过期、切换账号或历史不再匹配时，下一条指令可能在同一 Claude 对话内重新建立云端线程并上传历史。停止未确认时请先核实状态，避免连续重发。
+- **等待时查看进度。** 流式请求默认等 15 秒后在思考区提示当前阶段，阶段不变时约每分钟提醒一次。`[Perplexity]` 表示插件状态，客户端可能将提示计入实时 token 计数，也可能折叠这个区域。此计数无法代表云端生成速度或账单。提示不会拼进回答正文、工具参数或结构化 JSON。非流式请求没有实时提示。
+- **`xhigh` 和 `max` 等待首段回答不限时。** 从启动对话 CLI 到收到第一段非空回答，插件不设截止时间，也不向 CLI 传入 `--timeout`。会话启动、读取附件、处理步骤、空输出和等待提示都不会提前启动计时。可以随时手动中止；一直没有回答的请求会持续占用一个并发名额。客户端、网关或云端服务仍可能断开连接。
+- **长时间无进展。** `xhigh` 和 `max` 收到首段非空回答后，其他推理强度从 CLI 启动时起，默认连续 180 秒没有进展时中断，最长运行 600 秒。新步骤、变化的处理记录和回答会重置无进展计时。发生超时时，有会话 ID 就请求云端停止，插件不会自行重发。
 
 ## Fast 与 Ultrafast
 
@@ -198,10 +199,11 @@ $env:MPC_PLUGIN = $PWD.Path
 - `showSpeedModels`：默认 `false`。开启后，账号支持的 Fast 和 Ultrafast 会额外列为可选模型。
 - `routeByUsage`：默认 `true`，允许 Magpie 按套餐已用百分比路由。`stopOnCredits` 默认 `false`，开启后的行为见[积分与隐私](#积分与隐私)。
 - `maxConcurrent`：默认 `2`，所有账号共享的对话并发上限。`maxQueued` 默认 `64`，设为 `0` 时忙碌就立即拒绝。Magpie 还可能有自己的排队限制。
-- `queueMs`：默认 `120000`，等待插件空位的最长时间。`timeoutMs` 默认 `600000`，单次 CLI 对话的超时时间。两者单位均为毫秒。
+- `queueMs`：默认 `120000`，等待插件空位的最长时间。`timeoutMs` 默认 `600000`，`xhigh` / `max` 从 CLI 首次返回非空回答起计时，其余推理强度从 CLI 启动起计时。两者单位均为毫秒。
 - `recoverInterrupted`：默认 `true`。设为 `false` 可关闭已中止线程的恢复检查，不影响正常续接。
-- `idleTimeoutMs`：默认 `180000` 毫秒，CLI 连续无进展的时限。`0` 关闭此检测，仍受 `timeoutMs` 限制。
-- `progressMs`：默认 `15000` 毫秒，流式等待提示的间隔。`0` 关闭提示，保留连接心跳。
+- `idleTimeoutMs`：默认 `180000` 毫秒，`0` 关闭此检测。与 `timeoutMs` 一样，显式设置也不会限制 `xhigh` / `max` 等待首段回答的时间。
+- `progressMs`：默认 `15000` 毫秒，检查是否需要提示等待状态的间隔；同一阶段的重复提示至少间隔约一分钟。`0` 关闭提示，保留连接心跳。
+- `streamToolText`：默认 `true`。有可选工具时，允许提前显示连续两次 CLI 输出中一致的正文开头。设为 `false` 可等整轮校验后再显示。
 - `loopTools`：默认 `["Read","Glob","Grep"]`，工具名区分大小写。`loopLimit` 默认 `4`，可设为 `3`–`100`；`0` 同时关闭提醒和暂停。
 - `contextChars`：默认 `2000000` 字符，按每 2 个字符约 1 token 向 Magpie 报告。它限制插件接受的输入量，模型自身的窗口和实际可读长度另有限制。
 - `mediaCacheMB`：默认 `32` MiB，范围 `0`–`256`。`0` 关闭内存附件缓存。
@@ -257,7 +259,7 @@ Claude Code / Claude Desktop
 - `service_tier: "priority"` 或 `speed: "fast"` 对应 Fast；`service_tier: "ultrafast"` 对应 Ultrafast。目标 ID 取自账号目录。`reasoning_effort` 或 `reasoning.effort` 独立选择推理强度，不支持的强度回到模型默认值。
 - 加速请求最多复用 5 分钟内在线查询的目录。账号没有该档位、请求参数冲突或排队期间目标发生变化时，插件在发送提示词前拒绝请求。自动纠错沿用原档位。
 - 会话匹配考虑账号、模型、速度、目标 ID、推理强度、历史和可用的 Magpie 标识，包括会话、调用方、工作目录和子代理。匹配后只发送新增内容和改动；无法确认时新开会话。标识组合以摘要保存，对话正文仍保留在快照中。
-- 每个会话存储最多保留 64 份快照，一小时内可续接。过期内容可能留在磁盘上直到下次写入。Windows 继承目录访问权限，Unix 使用文件权限 `600`。
+- 每个会话存储最多保留 64 份快照。普通续接期限为一小时，明确记录中止的会话可核验恢复两小时。过期内容可能留在磁盘上直到下次写入。Windows 继承目录访问权限，Unix 使用文件权限 `600`。
 
 </details>
 
@@ -267,7 +269,7 @@ Claude Code / Claude Desktop
 - 客户端工具定义写入提示词。模型通过 `<tool_call>` 文本块提出请求，插件将其转换成标准 `tool_calls`。工具是否执行由客户端决定。模型对协议的遵循程度会影响可靠性。
 - 同一回复中，工具名和规范化参数相同的调用只交付一次。对象键顺序不影响去重，数组顺序和字符串内容保留。并行工具结果按 ID 匹配并保留原调用顺序。插件校验常见类型、必填项、长度、数值范围、`enum`、`const` 和简单对象的 `additionalProperties`，复杂规则和工具权限仍由客户端校验。
 - 默认监测的工具连续两轮参数及结果均相同时，下一轮会提示模型换方法。达到 `loopLimit` 后，插件在调用 CLI 前返回 HTTP 400 `tool_loop`。新用户指令、参数或结果变化、结果不齐都会打断计数。请谨慎监测需要正常重复的轮询和写入工具。
-- 普通文本随 CLI 输出转发。有工具、附件读取校验或结构化 JSON 时，插件可先发送空的 `assistant` 进度事件，整批校验后再交付内容。流开始后的错误通过流内事件报告。特定格式错误最多自动纠正一次；已发送可见正文后停止自动纠错。
+- 普通文本随 CLI 输出转发。工具定义未变的续接只重复简短的调用规则。工具可选时，稳定的正文开头可先显示，遇到标签或反引号就等待校验。工具参数始终整批校验后交付。强制工具、附件读取校验和结构化 JSON 仍会缓冲。流开始后的错误通过流内事件报告。特定格式错误最多自动纠正一次；已发送可见正文后停止自动纠错。云端改写已显示的文字时返回 `answer_changed`，不会保存不一致的快照。
 - 支持 `stop`、`response_format`（`json_object` 和 `json_schema`）、`parallel_tool_calls` 和 `stream_options.include_usage`。`max_tokens` / `max_completion_tokens` 作为生成指导。CLI 无法控制 `temperature`、`top_p`、`logprobs`、`seed`、各类 penalty 和 `n > 1`，这些参数会被忽略。`usage` 中的 token 数是估算值。
 - 启用工具时，正文中的完整工具调用示例可能触发调用或报错。反引号中的单个标签按文字处理；指定 JSON 输出时，完整 JSON 中的标签按数据处理。
 - 云端自带工具无法彻底关闭。插件检查 CLI 事件，允许只读附件处理、引用、上下文压缩和媒体生成相关操作。检测到设备调用、命令执行等异常事件时会尝试停止并丢弃结果。收到事件时，云端动作可能已经发生。
@@ -291,7 +293,8 @@ Claude Code / Claude Desktop
 
 - 插件在等待中的会话和子代理之间轮流分配空位，同一队列按进入顺序处理。积分保护和限流冷却按邮箱隔离，仅对当前插件实例生效。
 - 临时连接故障时，登录状态、模型目录、用量查询和媒体下载可在原超时范围内重试一次。限流或认证失败不会触发重试。网络异常时插件不会自动重发模型对话。
-- `runLog` 每行记录一个 JSON 对象。`model`、`serviceTier`、`effort` 和 `resumed` 分别表示目标模型、速度、推理强度和是否续接。`recovered: true` 表示已通过中止恢复核验。`prepareMs`、`queueMs`、`accountCheckMs` 分别记录准备、等待空位和核对账号的耗时；`firstMs` 记录 CLI 首次回答事件的耗时。
+- `runLog` 每行记录一个 JSON 对象。`model`、`serviceTier`、`effort` 和 `resumed` 分别表示目标模型、速度、推理强度和是否续接。`recovered: true` 表示已通过中止恢复核验。`prepareMs` 包含准备和恢复核验（`recoveryMs`），`queueMs` 表示等待空位的时间。
+- 从取得空位开始计时：`accountCheckMs` 为账号核对耗时，`execMs`、`sessionMs`、`firstStepMs`、`firstMs` 和 `turnEndMs` 依次记录启动 CLI、收到会话 ID、首次处理进展、首次非空回答和轮次结束事件的时间点。缺少对应事件时省略。`drainMs` 是结束事件到 CLI 退出的耗时；`maxGapMs` 是最长无进展时间，`idleMs` 是最后生效的无进展时限。单位均为毫秒。
 - `firstVisibleMs`、`toolReadyMs`、`totalMs` 从插件收到对话请求算起，分别记录首次可见正文、工具参数校验完成并交付、请求结束的时间，包含纠错。空进度事件不计入可见正文，耗时不含客户端渲染和工具执行。
 - `historyHits`、`mediaHits`、`mediaRetries`、`repeats`、`toolCount` 记录历史复用、附件命中、下载重试、连续相同轮数和工具数。`delivery` 记录最终结果或 `retry`，本地拒绝记为 `attempt: 0`。
 
@@ -343,7 +346,9 @@ Stay in the same Claude conversation and send the next instruction with the same
 
 With `recoverInterrupted: true` (default), the plugin matches the latest checkpoint against the identified conversation, verifies the account and queries the exact cloud thread. A confirmed cancellation on a matching private thread permits incremental continuation from the last completed exchange. This check also covers v0.8 checkpoints. A missing or expired checkpoint may require uploading client history to a new cloud thread in the same Claude conversation. If a stop is unconfirmed, check the session before sending again.
 
-`progressMs` defaults to `15000`. Streaming requests can show elapsed time and status in a separate thinking block. Clients may hide it. JSON responses and assistant text stay clean. `idleTimeoutMs` defaults to `180000`: a stalled CLI turn is interrupted with `idle_timeout` and the plugin requests a remote stop when it has a thread ID. No chat is automatically replayed. Increase this interval for long silent reasoning. Set either option to `0` to disable that feature independently. The overall timeout still applies.
+`progressMs` defaults to `15000`. Streaming requests can show status in a separate thinking block. Unchanged stages repeat about once a minute. Clients may hide these notices or count them in the live token display. JSON responses and assistant text stay clean.
+
+With `xhigh` or `max`, the plugin waits indefinitely for the first nonempty CLI answer. It omits `--timeout` and starts both `idleTimeoutMs` (default 180 seconds) and `timeoutMs` (default 600 seconds) only after the first nonempty answer arrives. Steps, notifications and empty output do not start these timers. Other efforts retain both limits from CLI startup. Set `idleTimeoutMs` to `0` to disable idle detection. A silent turn holds a slot until it ends or you cancel; clients, gateways and the cloud service can still disconnect. The plugin never automatically replays a timeout.
 
 ### Fast and Ultrafast
 
@@ -378,7 +383,7 @@ Read the current options with `magpie plugin options <plugin-path>`. Supply the 
 
 Browser profiles contain CLI credentials. They live in `%LOCALAPPDATA%\magpie-perplexity-cli-plus-profiles` on Windows or under `$XDG_DATA_HOME` (default `~/.local/share`) on Unix. Removing a Magpie account leaves its CLI sign-in intact. To sign out, set `PPLX_HOME` to the correct profile, verify the email with `perplexity account status`, then run `perplexity logout --account-only`.
 
-The cache is `magpie-perplexity-cli-plus` under `XDG_CACHE_HOME` when set, otherwise `%LOCALAPPDATA%` on Windows or `~/.cache` on Unix. `sessions.store` and additional `sessions.store.<hash>` files contain compressed, **unencrypted** conversation text and tool results. Up to 64 snapshots per store are eligible for reuse for one hour. Older data can remain until the next write. Disable the plugin before deleting those files. Model catalogs use `models.json.<hash>`.
+The cache is `magpie-perplexity-cli-plus` under `XDG_CACHE_HOME` when set, otherwise `%LOCALAPPDATA%` on Windows or `~/.cache` on Unix. `sessions.store` and additional `sessions.store.<hash>` files contain compressed, **unencrypted** conversation text and tool results. Up to 64 snapshots per store are eligible for reuse for one hour. Identified checkpoints marked as interrupted may be verified for recovery for two hours from the last completed reply. Older data can remain until the next write. Disable the plugin before deleting those files. Model catalogs use `models.json.<hash>`.
 
 Update the existing folder between tasks, toggle the plugin off and on, then refresh models. Version 0.9 reads session stores from 0.3–0.8. Versions before 0.6 cannot read the shared-prefix format used by longer sessions. Remove additional accounts before downgrading to a version earlier than 0.7.
 
@@ -386,7 +391,7 @@ Update the existing folder between tasks, toggle the plugin off and on, then ref
 
 - Magpie translates client protocols to Chat Completions. Each turn starts `perplexity computer exec` in a temporary folder. New sessions use `--device cloud --no-project --incognito --on-interaction fail`. Matching conversations use `--resume` with incremental changes. Switching account, model, speed or effort can open a new thread and resend history.
 - The model requests client tools through `<tool_call>` text blocks. The plugin validates, deduplicates and converts them to `tool_calls`. The client controls execution and permissions. Complex schemas still need client validation. Full call examples in prose may trigger a call or an error. Tags in a complete structured JSON reply remain data.
-- Plain text streams as it arrives. Tool calls, verified attachments and JSON may start with an empty progress event while the plugin validates the response. A malformed result may trigger one correction before visible output. The plugin checks cloud tool events and tries to stop disallowed commands or device use. A cloud action may already have happened when its event arrives.
+- Plain text streams as it arrives. With optional tools, `streamToolText` defaults to `true` and can release prose confirmed by a second update before the first markup. Tool arguments, mandatory calls, verified attachments and JSON wait for validation. An unchanged tool catalog needs only a short reminder on resume. A malformed result may trigger one correction before visible output. The plugin checks cloud tool events and tries to stop disallowed commands or device use. A cloud action may already have happened when its event arrives.
 - `stop`, `response_format`, `parallel_tool_calls` and `stream_options.include_usage` are supported. Token caps are guidance and `usage` is estimated. Sampling parameters, penalties, `logprobs`, `seed` and `n > 1` are ignored.
 - Long input above roughly 36,000 characters may be uploaded as a paged text attachment with random read checks. A successful check cannot guarantee full recall. Oversized input returns `context_length_exceeded`. See the [upstream macOS measurements](https://github.com/ly6656/magpie-perplexity-cli/tree/98e46fee9de6b59afebb46378835469a1c27508c) for historical examples.
 - Images, PDFs, audio and video support `data:`, `http(s):` and `file:` URLs, up to 24 media files per request and 20 MiB per file. Local and inline attachments may be reused within a session for up to five idle minutes, with 64 cache entries. Remote URLs are rechecked on every request, including redirects. A proxy resolving a public name to a private address can defeat local address checks. Generated media arrive in Markdown, limited to 8 MiB per file and 12 MiB per turn.

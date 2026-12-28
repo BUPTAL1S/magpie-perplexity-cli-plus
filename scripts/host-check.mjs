@@ -35,7 +35,7 @@ if (args[0] === "login") {
   if (id !== "c" || args.join(" ") !== "login --account-only --browser") process.exit(6);
   fs.writeFileSync(path.join(home, "approved"), "yes");
   console.log("private-login-output");
-} else if (args[1] === "models") emit({ models: [{ model: "fixture", label: "Fixture", efforts: ["low", "high"],
+} else if (args[1] === "models") emit({ models: [{ model: "fixture", label: "Fixture", efforts: ["low", "high", "xhigh", "max"],
     speeds: id === "a" ? [{ label: "Fast", model: "accelerated" }, { label: "Ultrafast", model: "burst" }] : [] },
   ...(id === "a" ? [] : [{ model: "only-" + id, efforts: [] }])] });
 else if (args[0] === "account") emit({ signed_in: id !== "c" || fs.existsSync(path.join(home, "approved")), email: id + "@example.invalid" });
@@ -45,6 +45,8 @@ else if (args[1] === "exec") {
   if (next && !input.includes("READ_OK")) process.exit(2);
   if (input.includes("host-private-session")) process.exit(4);
   if (next && args[args.indexOf("--resume") + 1] !== "thread-" + id) process.exit(7);
+  const deep = ["xhigh", "max"].includes(args[args.indexOf("--effort") + 1]);
+  if (!next && args.includes("--timeout") === deep) process.exit(8);
   emit({ type: "session.started", thread_id: "thread-" + id, target: next ? null : "cloud", resumed: next });
   const block = (args) => "<tool_call>" + JSON.stringify({ name: "Read", arguments: args }) + "</tool_call>";
   const file_path = ${JSON.stringify(file)};
@@ -93,7 +95,7 @@ try {
   assert.ok(row.signedIn && !row.fellBack);
   assert.equal(row.single, false);
   assert.equal(row.methods.length, 3);
-  assert.deepEqual(row.models.map((m) => [m.id, m.variants]), [[model, ["low", "high"]]]);
+  assert.deepEqual(row.models.map((m) => [m.id, m.variants]), [[model, ["low", "high", "xhigh", "max"]]]);
   assert.equal(row.models[0].fast, true);
   assert.deepEqual(row.models[0].serviceTiers, ["priority", "ultrafast"]);
   async function add(method, inputs) {
@@ -145,11 +147,11 @@ try {
     messages.push({ ...request, tool_calls: [{ id: newId, type, function: fn }] }, { ...result, tool_call_id: newId });
   }
   assert.equal(JSON.parse(await ask(true, undefined, 400)).error.code, "tool_loop");
-  for (const [selection, reply] of [[{ service_tier: "priority" }, "accelerated"], [{ speed: "fast" }, "accelerated"], [{ service_tier: "ultrafast" }, "burst"]]) {
-    const body = { ...selection, reasoning_effort: "low", messages: [messages[0]] };
+  for (const [selection, reply, effort] of [[{ service_tier: "priority" }, "accelerated", "low"], [{ speed: "fast" }, "accelerated", "xhigh"], [{ service_tier: "ultrafast" }, "burst", "max"]]) {
+    const body = { ...selection, reasoning_effort: effort, messages: [messages[0]] };
     const result = JSON.parse(await ask(false, undefined, 200, a, body));
     assert.equal(result.model, model);
-    assert.equal(result.choices[0].message.content, `${reply}:low`);
+    assert.equal(result.choices[0].message.content, `${reply}:${effort}`);
   }
   const refused = await ask(false, undefined, 400, b, { speed: "fast", messages: [messages[0]] });
   assert.equal(JSON.parse(refused).error.code, "unsupported_service_tier");
@@ -164,7 +166,7 @@ try {
   assert.equal(log[5].delivery, "tool_loop");
   assert.deepEqual(log.slice(6, 9).map((r) => r.serviceTier), ["priority", "priority", "ultrafast"]);
   assert.equal(log[9].attempt, 0);
-  console.log("Magpie host: three fixture accounts, per-account models and quota, Fast, Ultrafast, effort, A-B-C-A dispatch, tools, resume, loop guard and timing passed.");
+  console.log("Magpie host: three fixture accounts, per-account models and quota, Fast, Ultrafast, effort deadlines, A-B-C-A dispatch, tools, resume, loop guard and timing passed.");
 } finally {
   child.stdin.end();
   try { await exit; } finally {

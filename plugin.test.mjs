@@ -17,7 +17,7 @@ import { readCatalog } from "./speeds.mjs";
 import { build, INLINE_CHARS, LINE_CHARS, measure } from "./prompt.mjs";
 import { readCalls, repeatCount, validate } from "./toolcalls.mjs";
 import { childEnv, localWindowsPath, safeWindowsName, windowsBin } from "./platform.mjs";
-import { cliError, createCli, createQueue } from "./cli.mjs";
+import { cliError, createCli, createQueue, idleLimit } from "./cli.mjs";
 
 for (const k of Object.keys(process.env)) if (/_proxy$/i.test(k)) delete process.env[k]; // tests choose their own route
 
@@ -497,6 +497,59 @@ test("buffered streams acknowledge generation early and expose only a verified t
   assert.equal(log().length, 2);
 });
 
+test("optional tools: stable prose arrives before CLI completion, with private arguments held until validation", async (t) => {
+  const lead = "我先检查调用结果。", body = `${lead}\n${CALL}`;
+  const s = await setup(t, [{ grow: [lead, lead + "\n<to", body.slice(0, -8)], hold: true, answer: body }]);
+  const response = await s.ask({ stream: true, tools: [SHELL] });
+  const reader = response.body.getReader(), decode = new TextDecoder();
+  const read = async () => decode.decode((await reader.read()).value);
+  assert.match(await read(), /"role":"assistant"/);
+  const early = await within(2500, read());
+  fs.writeFileSync(path.join(s.dir, "continue"), "");
+  assert.ok(early.includes(lead));
+  assert.doesNotMatch(early, /<to|tool_calls|uname/);
+  const rest = await read();
+  assert.match(rest, /tool_calls.*uname/);
+  assert.doesNotMatch(rest, /<to|我先检查/);
+  while (!(await reader.read()).done) { /* drain */ }
+  const [log] = runsOf(s.dir);
+  assert.ok(log.firstVisibleMs <= log.toolReadyMs && log.sessionMs <= log.firstMs && log.firstMs <= log.turnEndMs);
+  assert.ok(log.drainMs >= 0 && log.maxGapMs >= 0 && log.idleMs === 180_000);
+});
+
+test("optional tools: no reissue after a visible prefix and no tool execution or checkpoint for changed text", async (t) => {
+  for (const [answer, code] of [["changed\n" + CALL, "answer_changed"], ["hello\n" + CALL + "<tool_call>bad", "tool_call_unreadable"]]) {
+    const s = await setup(t, [{ grow: ["hello", "hello\n<tool"], answer }, { answer: "do not retry" }]);
+    const stream = await events(await s.ask({ stream: true, tools: [SHELL] }));
+    assert.equal(stream.at(-1).error.code, code);
+    assert.equal(stream.map((e) => e.choices?.[0]?.delta.content ?? "").join(""), "hello");
+    assert.ok(!stream.some((e) => e.choices?.[0]?.delta.tool_calls));
+    assert.equal(s.log().length, 1);
+    assert.equal(fs.existsSync(fakeOptions(s.dir).sessionStore), false);
+  }
+});
+
+test("optional tools: keep fences, arguments, READ checks, JSON, mandatory calls and opt-outs buffered", async (t) => {
+  for (const mode of ["fence", "read", "json", "forced", "off"]) {
+    const prefix = mode === "fence" ? "```json\n" : "", suffix = mode === "fence" ? "\n```" : "";
+    const s = await setup(t, [{ grow: mode === "fence" ? [prefix + "<", prefix + CALL] : ["private", "private draft"],
+      answer: mode === "json" ? '{"ok":true}' : prefix + CALL + suffix }], { streamToolText: mode !== "off" });
+    const stream = await events(await s.ask({ stream: true, tools: [SHELL],
+      ...(mode === "read" ? { messages: [user("large ".repeat(9000))] } : {}),
+      ...(mode === "json" ? { response_format: {type:"json_object"} } : {}),
+      ...(mode === "forced" ? { tool_choice: "required" } : {}) }));
+    assert.equal(stream.at(-1).choices[0].finish_reason, mode === "json" ? "stop" : "tool_calls");
+    assert.equal(stream.map((e) => e.choices[0].delta.content).join(""), mode === "json" ? '{"ok":true}' : "");
+  }
+});
+
+test("optional tools: split stop sequences cannot leak through the preview", async (t) => {
+  const s = await setup(t, [{ grow: ["start ST", "start STOP later", `start STOP later${CALL}`], answer: `start STOP later${CALL}` }]);
+  const stream = await events(await s.ask({ stream: true, stop: "STOP", tools: [SHELL] }));
+  assert.equal(stream.map((e) => e.choices[0].delta.content).join(""), "start");
+  assert.ok(!stream.some((e) => e.choices[0].delta.tool_calls));
+});
+
 test("lenient coercion fixes quoted primitives", () => {
   const schema = { type: "object", properties: { n: { type: "integer" }, ok: { type: "boolean" }, items: { type: "array" } } };
   const r = validate({ n: "42", ok: "true", items: "[1,2]" }, schema);
@@ -944,6 +997,29 @@ test("recovery: both v0.8 used checkpoints and new interrupted checkpoints survi
   }
 });
 
+test("recovery: grace is bounded and only extends a known interruption in an identified chat", async (t) => {
+  const s = await setup(t, [{ answer: LONG }, { hang: true }]);
+  await (await interruptTurn(s)).waiting;
+  const file = fakeOptions(s.dir).sessionStore;
+  const raw = JSON.parse(inflateSync(fs.readFileSync(file)));
+  const record = raw.sessions.at(-1), scope = record.scope;
+  function load(minutes, interrupted, identified = true) {
+    Object.assign(record, { at: Date.now() - minutes * 60_000, interrupted, scope: identified ? scope : "" });
+    fs.writeFileSync(file, deflateSync(JSON.stringify(raw)));
+    return createSessions({ storeFile: file });
+  }
+  const take = (store) => store.take(record.key, recoveryBody(), scope, undefined, true);
+  for (const args of [[65, undefined], [65, false], [121, true], [65, true, false]]) {
+    assert.equal(take(load(...args)).miss, "no_sessions");
+  }
+  const store = load(65, true);
+  const held = take(store);
+  assert.equal(held.recovering, true);
+  assert.equal(take(store).miss, "already_taken");
+  store.giveBack(held.session, true);
+  assert.equal(take(store).recovering, true);
+});
+
 test("recovery: unconfirmed stop blocks sending, client can retry in the same chat after confirmation", async (t) => {
   const s = await setup(t, [{ answer: LONG }, { hang: true }, { answer: R1 }]);
   await (await interruptTurn(s)).waiting;
@@ -1035,6 +1111,112 @@ test("idle timeout: empty heartbeats and repeated answer snapshots cannot extend
   assert.equal(s.log().length, 1);
 });
 
+test("idle timeout: xhigh and max defer all limits until the first nonempty answer", () => {
+  for (const level of ["xhigh", "max", "high", "medium", "low", undefined]) {
+    const deep = level === "xhigh" || level === "max";
+    for (const configured of [undefined, 0, 100, 180_000]) {
+      assert.equal(idleLimit(configured, level, true), deep ? 0 : configured ?? 180_000);
+      assert.equal(idleLimit(configured, level, false), configured ?? 180_000);
+    }
+  }
+});
+
+test("deep wait: new and resumed turns survive startup, steps and empty output past both budgets", async (t) => {
+  const s = await setup(t, [{ answer: LONG }, { answer: R1 }], { timeoutMs: 500, idleTimeoutMs: 220, progressMs: 100 });
+  fs.writeFileSync(path.join(s.dir, "fake.mjs"), FAKE
+    .replace('["low", "medium"]', '["low", "medium", "xhigh", "max"]')
+    .replace("if (!s.noStart)", `await new Promise(r=>setTimeout(r,320)); if (!s.noStart)`)
+    .replace("for (const e of s.events ?? []) say(e);", `
+      say({type:"item.updated",item:{kind:"answer_markdown",id:"a",markdown:"   "}});
+      say({type:"item.completed",item:{kind:"step",id:"s",tool_name:"read",status:"completed"}});
+      await new Promise(r=>setTimeout(r,650));`));
+  const messages = [user("context")];
+  for (const reasoning_effort of ["xhigh", "max"]) {
+    const first = await s.ask({ reasoning_effort, messages });
+    assert.equal(first.status, 200);
+    const message = (await first.json()).choices[0].message;
+    const chunks = await events(await s.ask({ reasoning_effort, messages:[...messages, message, user("next")], stream:true }));
+    assert.ok(chunks.some(e => e.choices?.[0].delta.reasoning_content?.includes("云端读取上下文")));
+    assert.equal(chunks.map(e => e.choices[0].delta.content).join(""), R1);
+  }
+  assert.deepEqual(s.log().map(resumedFrom), [null,"t0",null,"t2"]);
+  assert.ok(s.log().every(({args}) => !args.includes("--timeout")));
+  assert.ok(runsOf(s.dir).every(r => r.firstMs > 800 && r.idleMs === 220));
+});
+
+test("deep wait: manual cancel still stops a silent thread, ordinary efforts retain the CLI deadline", async (t) => {
+  const s = await setup(t, [{hang:true}, {answer:"ok"}], {maxConcurrent:1});
+  const cli = createCli(fakeOptions(s.dir));
+  const abort = new AbortController(), stages = [];
+  try {
+    const running = cli.run({ text:"test", model:"m1", effort:"max", signal:abort.signal,
+      onStatus(stage, limit) {
+        stages.push([stage, limit]);
+        if (stage === "cloud") abort.abort();
+      }});
+    await assert.rejects(running, {code:"client_closed"});
+    assert.deepEqual(stages.filter(([,limit]) => limit != null), [["starting",0],["cloud",0]]);
+    assertStopped(s.dir);
+    await cli.run({ text:"test", model:"m1", effort:"high" });
+    const [deep, regular] = s.log();
+    assert.ok(!deep.args.includes("--timeout"));
+    assert.equal(regular.args[regular.args.indexOf("--timeout")+1], "600s");
+  } finally { await cli.dispose(); }
+});
+
+test("deep wait: both idle and overall deadlines still protect a stalled partial answer", async (t) => {
+  for (const [effort, idleTimeoutMs, timeoutMs, code] of [["max",260,2500,"idle_timeout"],["xhigh",0,350,"timeout"]]) {
+    const s = await setup(t, [{hang:true,events:[{type:"item.updated",item:{id:"a",kind:"answer_markdown",markdown:"started"}}]}]);
+    const cli = createCli({...fakeOptions(s.dir), idleTimeoutMs, timeoutMs});
+    const stages = [];
+    try {
+      const outcome = await within(3500, cli.run({ text:"test", model:"m1", effort,
+        onStatus(stage, limit) { stages.push([stage,limit]); } }).catch(e=>e.code));
+      assert.equal(outcome,code);
+      assert.deepEqual(stages.find(([stage]) => stage === "answer"),["answer",idleTimeoutMs]);
+      assertStopped(s.dir);
+      assert.equal(s.log().length,1);
+    } finally { await cli.dispose(); }
+  }
+});
+
+test("idle timeout: changing notes and step details count; repeats, notices and pings do not leak or keep a turn alive", async (t) => {
+  const s = await setup(t, [{ hang: true }], { idleTimeoutMs: 680, progressMs: 60, timeoutMs: 3000 });
+  fs.writeFileSync(path.join(s.dir, "fake.mjs"), FAKE.replace('if (s.hang) setInterval(() => {}, 1000);', `
+    if (s.hang) {
+      const privateText = "sensitive-note-123", step = n => ({type:"item.updated",item:{id:"s",kind:"step",detail:[{kind:"note",text:privateText+n}]}});
+      for (const kind of ["note","update","step","step"]) {
+        await new Promise(r=>setTimeout(r,390));
+        say(kind === "step" ? step(Date.now()) : {type:"item.updated",item:{kind,id:"n",text:privateText}});
+      }
+      setInterval(()=>{ say(step(42)); say({type:"ping"}); say({type:"item.updated",item:{kind:"notice",text:String(Date.now())}}); }, 65);
+    }`));
+  const stream = await events(await s.ask({ stream:true, tools:[SHELL] }));
+  assert.equal(stream.at(-1).error.code, "idle_timeout");
+  const [run] = runsOf(s.dir);
+  assert.ok(run.ms >= 2100 && run.firstStepMs > 0 && run.firstMs == null);
+  assert.doesNotMatch(JSON.stringify([stream,run]), /sensitive-note/);
+  assert.equal(stream.filter((e) => e.choices?.[0]?.delta.reasoning_content?.includes("云端处理中")).length, 1);
+});
+
+test("waiting feedback: repeated idle ticks do not generate a stream of thinking tokens", async () => {
+  const cli = { async run({ onStatus }) {
+    onStatus("cloud", 0);
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    onStatus("reading", 0);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    return { answer: "real output" };
+  }};
+  const chat = createChat({ cli, models: async () => [{id:"m",efforts:[]}], limitOf: () => 1000, progressMs: 25 });
+  const stream = await events(await chat({ model: "m", messages: [user("q")], stream:true, stream_options:{include_usage:true} }));
+  const notices = stream.map((e)=>e.choices[0]?.delta.reasoning_content).filter(Boolean);
+  assert.equal(notices.length, 2);
+  assert.match(notices[0], /等待云端响应/);
+  assert.match(notices[1], /读取上下文/);
+  assert.equal(stream.map((e)=>e.choices[0]?.delta.content).join(""), "real output");
+  assert.ok(stream.at(-1).usage.completion_tokens < 20);
+});
+
 test("idle timeout: changing output keeps a slow tool call alive; progress stays outside tool arguments", async (t) => {
   const s = await setup(t, [{ answer: CALL }], { idleTimeoutMs: 700, progressMs: 140 });
   fs.writeFileSync(path.join(s.dir, "fake.mjs"), FAKE.replace("for (const e of s.events ?? []) say(e);", `
@@ -1117,6 +1299,27 @@ test("changed tool definitions are sent to the resumed session", async (t) => {
   await ask({ messages: [...messages, m, { role: "tool", tool_call_id: m.tool_calls[0].id, content: "R" }], tools: [SHELL, other] });
   const b = log()[1];
   assert.ok(b.args.includes("--resume") && b.input.includes("new or changed") && b.input.includes("other_tool"));
+});
+
+test("unchanged tool catalog: shorter resumes avoid an attachment near the inline limit; definitions still update", async (t) => {
+  const s = await setup(t, [{answer: LONG}, {answer: R1}, {answer:"done"}]);
+  const tools = [SHELL, ...Array.from({length:37}, (_,i) => ({name:`client_fixture_action_${i}`, description:"description"}))];
+  const messages = [user("begin")];
+  await s.ask({messages,tools});
+  messages.push(bot(LONG),user("X".repeat(34_200)));
+  const r = await s.ask({messages,tools});
+  assert.equal(r.status, 200);
+  const [first, next] = s.log();
+  assert.match(first.input,/client_fixture_action_36/);
+  assert.equal(resumedFrom(next), "t0");
+  assert.equal(next.files.length, 0);
+  assert.doesNotMatch(next.input,/client_fixture_action_36/);
+  assert.ok(next.input.includes(messages.at(-1).content));
+  assert.match(next.input, /<tool_call>.*arguments/);
+  tools.at(-1).description="updated definition";
+  messages.push(bot(R1),user("next"));
+  await s.ask({messages,tools});
+  assert.match(s.log()[2].input,/updated definition/);
 });
 
 test("long input, first and resumed: one attachment each, contents whole", async (t) => {

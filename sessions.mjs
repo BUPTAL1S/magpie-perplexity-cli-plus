@@ -8,6 +8,10 @@ import { tagsIn } from "./media.mjs";
 import { canonicalJson } from "./toolcalls.mjs";
 
 const SESSION_MS = 60 * 60_000, SESSIONS = 64;
+// Leave time to recover even if a long request consumed most of the hour.
+// Only a known interruption in an identified conversation gets this grace;
+// legacy `used` records, failures and ordinary resumes keep their old limit.
+const recent = (s) => Date.now() - s.at <= SESSION_MS * (s.scope && s.used && s.interrupted === true ? 2 : 1);
 
 export const hash = (s) => createHash("sha256").update(s).digest("hex").slice(0, 10);
 
@@ -280,13 +284,14 @@ function writeStore(file, held) {
 }
 
 export function createSessions({ storeFile } = {}) {
-  let held = storeFile ? readStore(storeFile).filter((s) => Date.now() - s.at <= SESSION_MS).slice(-SESSIONS) : [];
+  let held = storeFile ? readStore(storeFile).filter(recent).slice(-SESSIONS) : [];
+  const claimed = new WeakSet();
   const persist = () => { if (storeFile) writeStore(storeFile, held); };
   return {
     // This is only a normalization hint. take() still checks every competing
     // history and makes the exclusive claim before starting the CLI.
     snapshot(key, body, tools, scope = "", stats) {
-      const latest = held.findLast((s) => s.key === key && (s.scope ?? "") === scope && Date.now() - s.at <= SESSION_MS);
+      const latest = held.findLast((s) => s.key === key && (s.scope ?? "") === scope && recent(s));
       return snapshot(body, undefined, tools, latest?.msgs, stats);
     },
     // \u2192 { session, fresh, changes, changed } | { miss, diff }. A session is handed out once: a regenerated reply starts afresh.
@@ -295,7 +300,7 @@ export function createSessions({ storeFile } = {}) {
       const cut = talk.findLastIndex((m) => m.role === "assistant") + 1;
       if (!cut) return { miss: "first_turn" };
       if (cut === talk.length || !talk.slice(cut).every((m) => ["user", "tool", "function"].includes(m.role))) return { miss: "no_new_input" };
-      held = held.filter((s) => Date.now() - s.at <= SESSION_MS);
+      held = held.filter((s) => recent(s) || claimed.has(s));
       if (!held.length) return { miss: "no_sessions" }; // nothing kept: just loaded, or all expired
       const scoped = held.filter((s) => (s.scope ?? "") === scope);
       const same = scoped.filter((s) => s.key === key);
@@ -360,6 +365,7 @@ export function createSessions({ storeFile } = {}) {
         now.msgs[i] = before;
       }
       const recovering = s === candidate;
+      claimed.add(s);
       s.used = true;
       s.interrupted = false; // a second request cannot claim this while verification is pending
       persist(); // a handed-out session stays taken even across a reload
@@ -368,10 +374,12 @@ export function createSessions({ storeFile } = {}) {
       return { session: s, recovering, fresh: talk.slice(end), changes, changed: changed.length ? changed.slice(0, 8) : undefined, how: Object.keys(how).length ? how : undefined };
     },
     // The turn it was handed out for was never sent, so the session is as it was.
-    giveBack(s, recovering = false) { s.used = recovering; s.interrupted = recovering; persist(); },
+    release(s) { claimed.delete(s); },
+    giveBack(s, recovering = false) { claimed.delete(s); s.used = recovering; s.interrupted = recovering; persist(); },
     interrupted(s) {
       // Keep `used` set, even across a downgrade. This is a candidate for
       // verification, never a promise that the cloud has already stopped.
+      claimed.delete(s);
       s.interrupted = true;
       persist();
     },

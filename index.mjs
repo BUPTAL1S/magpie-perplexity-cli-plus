@@ -130,7 +130,7 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
     const checkIdentity = (signal) => checkAccount(cli, email, signal);
     const cli = createCli({ ...cliOptions, home, sharedQueue, checkIdentity, limits,
       timeoutMs: own.timeoutMs ?? 600_000, lingerMs: own.lingerMs,
-      idleTimeoutMs: integer(own.idleTimeoutMs, 180_000, 0, 2_147_483_647),
+      idleTimeoutMs: integer(own.idleTimeoutMs, undefined, 0, 2_147_483_647),
       stopOnCredits: own.stopOnCredits === true, chargeCheckMs: own.chargeCheckMs });
     const models = catalog(cli, checkIdentity, cacheFile && `${cacheFile}.${key}`, own.showSpeedModels === true);
     const state = { email, home, cli, models, checkIdentity,
@@ -141,7 +141,7 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
           : (defaultSessions ??= createSessions({ storeFile: sessionStore }));
         state.chat = createChat({ cli, models, limitOf: maxCharsOf, blocked: cli.blocked, sessions,
           onRun, mediaCache, loopLimit, loopTools, recoverInterrupted: own.recoverInterrupted !== false,
-          progressMs: integer(own.progressMs, 15_000, 0, 2_147_483_647) });
+          streamToolText: own.streamToolText !== false, progressMs: integer(own.progressMs, 15_000, 0, 2_147_483_647) });
         return state.chat(body, signal, scope, identified);
       },
     };

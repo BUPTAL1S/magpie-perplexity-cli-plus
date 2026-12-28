@@ -80,6 +80,14 @@ const closing = () => new CliError("插件正在关闭。", "shutting_down", 503
 const disconnected = () => new CliError("客户端已断开。", "client_closed", 499);
 const validThread = (id) => typeof id === "string" && /^[a-z0-9][\w.-]*$/i.test(id) && id !== "last";
 
+// These efforts can be silent indefinitely. Neither a session ID nor a
+// processing step is an answer, including on a resumed thread.
+const waitForFirstAnswer = (effort) => effort === "xhigh" || effort === "max";
+export function idleLimit(configured, effort, waitingForAnswer) {
+  if (waitingForAnswer && waitForFirstAnswer(effort)) return 0;
+  return configured ?? 180_000;
+}
+
 // FIFO within a project/session/subagent, round-robin between backlogged
 // scopes. A lone scope can use every available slot.
 export function createQueue({ limit, maxQueued, queueMs, serialAccounts = false }) {
@@ -149,7 +157,7 @@ function onProcessExit() { for (const cleanup of exits) cleanup(); }
 
 export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs = 120_000, maxQueued = 64,
   sharedQueue, limits = requestLimits(), checkIdentity,
-  stopOnCredits = false, chargeCheckMs = 5000, timeoutMs = 600_000, idleTimeoutMs = 180_000,
+  stopOnCredits = false, chargeCheckMs = 5000, timeoutMs = 600_000, idleTimeoutMs,
   lingerMs = 60_000, configFile, onRun = () => {} }) {
   const children = new Set(), dirs = new Set();
   const shutdown = new AbortController();
@@ -331,7 +339,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
   }
 
   // → { answer, threadId, unread }. onText gets the answer as it grows.
-  async function run({ text, files = [], model, effort, resume, names = files.map((f) => f.name), signal, scope, beforeSend, onText, onProgress, onStatus, log = {}, report = onRun }) {
+  async function run({ text, files = [], model, effort, resume, names = files.map((f) => f.name), signal, scope, beforeSend, onText, onPreview, onProgress, onStatus, log = {}, report = onRun }) {
     const refused = blocked();
     if (refused) throw refused;
     const queued = Date.now();
@@ -341,6 +349,12 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
     let outcome = "error", detail, firstMs, accountCheckMs, stoppedBy;
     let dir, child, threadId, timer, idle, onAbort, linger, cut = false, finish;
     let ended, failure;
+    let execMs, sessionMs, firstStepMs, turnEndMs, drainMs, idleMs, lastProgress, maxGapMs = 0;
+    const markGap = () => {
+      const now = performance.now();
+      if (lastProgress != null) maxGapMs = Math.max(maxGapMs, Math.round(now - lastProgress));
+      lastProgress = now;
+    };
     try {
       if (closed) throw closing();
       if (signal?.aborted) throw disconnected();
@@ -366,7 +380,11 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
       fs.mkdirSync(assetsDir);
       // Generated files land in this folder at turn end and leave with the answer; nothing else may write here.
       // No --usage: with it the CLI holds the finished turn open for some 40 seconds, waiting for the bill.
-      const args = ["computer", "exec", "--json", "--verbose=4", "--on-interaction", "fail", `--save-assets=${assetsDir}`, "--timeout", `${Math.ceil(timeoutMs / 1000)}s`];
+      const deferTimeout = waitForFirstAnswer(effort);
+      const args = ["computer", "exec", "--json", "--verbose=4", "--on-interaction", "fail", `--save-assets=${assetsDir}`];
+      // The CLI counts --timeout from process startup. It cannot defer that
+      // deadline, so enforce the post-answer budget locally for these turns.
+      if (!deferTimeout) args.push("--timeout", `${Math.ceil(timeoutMs / 1000)}s`);
       if (resume) args.push("--resume", resume);
       else args.push("--device", "cloud", "--no-project", "--incognito", "--model", model, ...(effort ? ["--effort", effort] : []));
       for (const f of files) {
@@ -375,21 +393,32 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
         args.push("--attach", p);
       }
       child = start([...args, "-"], cwd);
+      execMs = Date.now() - began;
       const halt = (e) => {
         if (failure) return;
         failure = e;
+        if (!ended) markGap();
         clearTimeout(idle);
         onStatus?.("halting");
         void stop(child);
       };
+      const armDeadline = () => {
+        timer = setTimeout(() => halt(new CliError(
+          `Perplexity ${deferTimeout ? "开始回答后" : ""}超过 ${Math.round(timeoutMs / 1000)} 秒没有完成，已停止。`,
+          "timeout", 504)), deferTimeout ? timeoutMs : timeoutMs + 5000);
+      };
       const progress = (stage) => {
         if (failure || ended) return;
-        onStatus?.(stage);
-        if (!idleTimeoutMs) return;
-        if (idle) idle.refresh();
-        else idle = setTimeout(() => halt(new CliError(
-          `Perplexity 连续 ${Math.ceil(idleTimeoutMs / 1000)} 秒没有返回新进展。本轮已中断，未自动重发。`,
-          "idle_timeout", 400)), idleTimeoutMs);
+        markGap();
+        const limit = idleLimit(idleTimeoutMs, effort, firstMs == null);
+        onStatus?.(stage, limit);
+        if (idle && limit === idleMs) { idle.refresh(); return; }
+        clearTimeout(idle);
+        idleMs = limit;
+        if (!limit) return;
+        idle = setTimeout(() => halt(new CliError(
+          `Perplexity 连续 ${Math.ceil(limit / 1000)} 秒没有返回新进展${firstMs == null ? "，尚未收到回答" : ""}。本轮已中断，未自动重发。`,
+          "idle_timeout", 400)), limit);
       };
       child.finished = new Promise((resolve) => { finish = resolve; });
       child.cancel = () => halt(closing());
@@ -397,11 +426,11 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
       signal?.addEventListener("abort", onAbort, { once: true });
       if (signal?.aborted) onAbort();
       progress(resume ? "resuming" : "starting");
-      timer = setTimeout(() => halt(new CliError(`Perplexity 超过 ${Math.round(timeoutMs / 1000)} 秒没有完成，已停止。`, "timeout", 504)), timeoutMs + 5000);
+      if (!deferTimeout) armDeadline();
       child.stdin.end(text);
       const answers = new Map(), assets = [];
       let failCode, started = false, reads = 0, searched = false, assetBytes = 0;
-      const seenSteps = new Set();
+      const seenSteps = new Set(), notes = new Map();
       // The turn is over but the CLI stays: give saved files time to arrive, then go on without it.
       const wait = () => { clearTimeout(linger); linger = setTimeout(() => { cut = true; child.kill("SIGKILL"); }, lingerMs); };
       child.lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -413,6 +442,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
         if (e.type === "session.started" && !started) {
           started = true;
           threadId = e.thread_id;
+          sessionMs = Date.now() - began;
           progress("cloud");
         }
         if (failure) {
@@ -432,10 +462,18 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
         const item = e.item;
         // Transport heartbeats, repeated snapshots and empty output are not
         // progress. A long read or a growing buffered response really is.
-        if (item?.kind === "step" && ["item.started", "item.updated", "item.completed"].includes(e.type)) {
-          const token = JSON.stringify([e.type, item.id, item.tool_name, item.status, item.title]);
-          if (!seenSteps.has(token)) {
-            seenSteps.add(token);
+        if (item && ["step", "note", "update"].includes(item.kind) && ["item.started", "item.updated", "item.completed"].includes(e.type)) {
+          const step = item.kind === "step";
+          const token = step && JSON.stringify([e.type, item.id, item.tool_name, item.status, item.title]);
+          // Only compare note content locally; it never goes to the stream or log.
+          const note = step ? [e.detail, item.detail, item.details].flat().filter((d) => d?.kind === "note").map((d) => d.text).join("")
+            : item.text ?? item.markdown;
+          const noteKey = `${item.kind}:${item.id ?? ""}`;
+          const changed = typeof note === "string" && note.trim() && note !== notes.get(noteKey);
+          if (changed) notes.set(noteKey, note);
+          if (changed || (step && !seenSteps.has(token))) {
+            if (step) seenSteps.add(token);
+            firstStepMs ??= Date.now() - began;
             progress(item.tool_name === "read" ? "reading" : "working");
           }
         }
@@ -449,14 +487,28 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
         }
         if (item?.kind === "answer_markdown") {
           const markdown = String(item.markdown ?? "");
-          if (markdown && markdown !== answers.get(item.id)) progress("answer");
+          const previous = answers.get(item.id);
+          if (markdown.trim() && markdown !== previous) {
+            if (firstMs == null) {
+              firstMs = Date.now() - began;
+              if (deferTimeout && !ended) armDeadline();
+            }
+            progress("answer");
+          }
           answers.set(item.id, markdown);
-          firstMs ??= Date.now() - began;
           // A buffered stream can acknowledge real progress without exposing a
           // partial tool call or unverified answer. Clean only text we will emit.
           if (onProgress && markdown && e.type === "item.updated") {
             onProgress();
             onProgress = undefined;
+          }
+          // Optional client tools: release only a confirmed prose prefix of
+          // the first item. Once markup starts, stop scanning growing JSON.
+          if (onPreview && answers.size === 1 && previous && markdown !== previous && markdown.startsWith(previous)) {
+            const end = previous.search(/[<`\0]/);
+            const prose = end < 0 ? previous : previous.slice(0, end);
+            if (prose) onPreview(clean(settled(prose)));
+            if (end >= 0) onPreview = undefined;
           }
           onText?.([...answers].map(([id, text]) => clean(id === item.id && e.type !== "item.completed" ? settled(markdown) : text)).join("\n\n"));
         }
@@ -468,6 +520,8 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
           limits.observe(failCode, e);
         }
         if (ended && !linger) {
+          markGap();
+          turnEndMs = Date.now() - began;
           clearTimeout(idle);
           onStatus?.("finishing");
           wait();
@@ -498,6 +552,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
         }
       }
       const { failed, code } = await child.gone;
+      if (turnEndMs != null) drainMs = Date.now() - began - turnEndMs;
       if (failure) throw failure;
       if (failed) throw missing();
       if (code === 124) throw new CliError("Perplexity 运行超时。", "timeout", 504);
@@ -536,7 +591,9 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
       }
       if (stopOnCredits && !closed && child?.pid && (outcome === "ok" || !limits.blocked())) void checkCredits(threadId).finally(() => queue.release(limits));
       else queue.release(limits);
-      report({ at: new Date().toISOString(), model, resumed: Boolean(resume), files: files.length, queueMs: began - queued, accountCheckMs, ms: Date.now() - began, firstMs, outcome, remoteStop, ...(stoppedBy ? { stoppedBy } : {}), ...log });
+      report({ at: new Date().toISOString(), model, resumed: Boolean(resume), files: files.length, queueMs: began - queued, accountCheckMs,
+        execMs, sessionMs, firstStepMs, firstMs, turnEndMs, drainMs, maxGapMs, idleMs,
+        ms: Date.now() - began, outcome, remoteStop, ...(stoppedBy ? { stoppedBy } : {}), ...log });
       // a folder that can't be deleted is no reason to lose the answer; it is tried again at exit
       if (dir) try { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: windows ? 3 : 0, retryDelay: 50 }); dirs.delete(dir); } catch { /* later */ }
       finish?.();

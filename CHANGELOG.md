@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.2
+
+- `xhigh` 和 `max` 等待首段回答不再限时。新建和续接时均省略 CLI 的 `--timeout`，收到第一段非空回答后才开始计算运行时间和无进展时间。保留等待提示、手动中止和其他推理强度的超时保护。
+- For `xhigh` and `max`, omit the CLI deadline and defer both timeouts until the first nonempty answer. Waiting notices, manual cancellation and other effort levels are unchanged.
+
+## 0.9.1
+
+- 按推理阶段处理无进展超时：`xhigh` 和 `max` 在云端启动后等待首段回答时默认允许 360 秒静默，其余阶段仍为 180 秒。显式设置优先。识别变化的 CLI 处理记录，减少重复等待提示。
+- 工具未变时缩短续接提示。默认提前显示可选工具轮次中已稳定的正文开头，参数仍需整批校验。可用 `streamToolText: false` 关闭。回答改写后不再保存不一致的快照。
+- 有明确标识且记录了中止的快照可在上次成功回答后两小时内核验恢复。诊断日志增加恢复、云端启动、首段回答、无进展间隔与收尾耗时。
+- Allow longer first-answer silence for `xhigh` and `max`, recognize changing progress notes and reduce duplicate waiting notices.
+- Shorten repeated tool instructions and stream stable prose before optional tool calls. Keep batch validation and discard inconsistent snapshots.
+- Allow two hours for verified recovery of identified interruptions and add per-stage timing diagnostics.
+
 ## 0.9.0
 
 - 中止后，在原 Claude 会话中发送下一条消息时，核对历史、账号及指定云端线程的取消状态，再尝试增量续接。支持检查 v0.8 已用快照。`recoverInterrupted` 默认开启。

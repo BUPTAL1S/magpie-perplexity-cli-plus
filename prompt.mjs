@@ -89,11 +89,22 @@ const TEXT_RULES = [
   "One exception: when the user asks you to create an image, video or audio file, you may use your media generation tools for exactly that. The file is shared back through the conversation automatically. Never use shell, search or connectors for it, and never generate media that wasn't asked for.",
 ];
 // Restated on every continued turn, because the cloud forgets fixed rules fastest.
-const CONTINUE_RULES = "The conversation continues. The same agent instructions, client tool definitions and rules apply, except as changed below; run nothing yourself: no shell, web search, connectors, sub-agents, file creation or device switching. The one exception stands: media generation tools only when the user asked for an image, video or audio file.";
+const CONTINUE_RULES = "Continue under the same agent instructions and rules, subject to the changes below. Run no built-in tools (shell, search, connectors, sub-agents, file creation, device switching). Exceptions: reading provided attachments and generating media explicitly requested by the user.";
 
-export function protocol(tools, choice, parallel = true, resumed = false) {
+export function protocol(tools, choice, parallel = true, resumed = false, unchanged = false) {
   if (!tools.length || choice === "none") return "No client tools are available this turn. Answer in text from the context.";
   const forced = forcedTool(choice);
+  // The exact definitions (including names) are already in this thread. Keep
+  // the wire format and this turn's constraints explicit, even after a stop.
+  if (resumed && unchanged) return [
+    "The same client tools are available. Only the client executes them. To request one, write one unfenced line per call, using its schema and valid JSON (escape Windows backslashes and newlines):",
+    '<tool_call>{"name":"tool_name","arguments":{"param":"value"}}</tool_call>',
+    parallel ? "Batch independent calls once each; results are numbered by request order. Wait for dependencies. Never invent results."
+      : "Send at most ONE tool call this turn. Wait for its result. Never invent results.",
+    choice === "required" ? "You MUST request at least one client tool."
+      : forced ? `You MUST request the client tool ${forced} and no other tool.`
+        : "Otherwise answer in plain text.",
+  ].join("\n");
   return [
     "CLIENT TOOLS. The client runs these on the user's own computer, after its own permission checks, and sends you the results. They are the only way to act. They are not your built-in tools: request them by writing text.",
     "To use tools, write one or more blocks exactly like this, each with a JSON object holding the tool name and its arguments: <tool_call>{\"name\":\"tool_name\",\"arguments\":{\"param\":\"value\"}}</tool_call>",
@@ -319,12 +330,12 @@ export function build(body, { maxChars, fix = "", seq = 0, media = [], missing =
 }
 
 // The prompt for a session that already holds everything before `fresh`, apart from `changes`. media are this turn's new images.
-export function buildNext(body, { fresh, changes = "", fix = "", seq = 0, media = [], missing = [], tools = turnTools(body), names = toolResults(body.messages) }) {
+export function buildNext(body, { fresh, changes = "", fix = "", seq = 0, media = [], missing = [], tools = turnTools(body), names = toolResults(body.messages), unchangedTools = false }) {
   const sections = [
     { key: "changes", title: "CHANGES SINCE YOUR LAST REPLY (these replace what you were told before)", text: changes },
     { key: "current", title: "NEW MESSAGES (reply to these)", text: fresh.map((m) => renderMessage(m, names)).join("\n\n") },
     { key: "output", title: "OUTPUT REQUIREMENTS", text: outputRules(body) },
   ].filter((s) => s.text);
-  const tail = [protocol(tools, body.tool_choice, body.parallel_tool_calls !== false, true), fix].filter(Boolean).join("\n\n");
+  const tail = [protocol(tools, body.tool_choice, body.parallel_tool_calls !== false, true, unchangedTools && !fix), fix].filter(Boolean).join("\n\n");
   return { ...pack([CONTINUE_RULES], sections, tail, seq, media, missing), tools };
 }

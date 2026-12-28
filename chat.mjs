@@ -149,7 +149,7 @@ const disconnected = () => new CliError("客户端已断开。", "client_closed"
 const stages = {
   prepare: "准备模型和附件", queue: "等待插件空位", account: "核对账号",
   stopping: "等待上一轮停止", halting: "正在停止本轮请求", checking: "核对中止的云端会话",
-  recovered: "已续接中止前的会话，等待云端响应",
+  recovered: "已续接，等待云端响应",
   starting: "启动云端会话", resuming: "续接云端会话", cloud: "等待云端响应",
   reading: "云端读取上下文", working: "云端处理中", answer: "接收并校验回答", finishing: "收取结果",
 };
@@ -179,7 +179,7 @@ async function prepare(body, id, models, signal, cache, scope, stats, tier) {
 
 export function createChat({ cli, models, limitOf, blocked = () => null, sessionStore, onRun,
   sessions = createSessions({ storeFile: sessionStore }), mediaCache = createMediaCache(), loopLimit = 4, loopTools,
-  recoverInterrupted = true, progressMs = 15_000 } = {}) {
+  recoverInterrupted = true, progressMs = 15_000, streamToolText = true } = {}) {
   const stopsInFlight = new Map();
   const verifyingThreads = new Set();
 
@@ -235,31 +235,35 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     let prior = sessions.take(key, body, scope, now, canRecover);
     if (prior.recovering) {
       status?.("checking");
+      const checking = performance.now();
       verifyingThreads.add(slot);
       try {
         if (await cli.cancelled(prior.session.threadId, target, effort, signal)) {
           prior.changes = [INTERRUPTED, prior.changes].filter(Boolean).join("\n\n");
           if (trace) trace.stats.recovered = true;
         } else {
+          sessions.release(prior.session);
           prior = { miss: "not_cancelled" };
         }
       } catch (e) {
         sessions.giveBack(prior.session, true);
         throw e;
       } finally {
+        if (trace) trace.stats.recoveryMs = Math.round(performance.now() - checking);
         verifyingThreads.delete(slot);
       }
     }
 
     let fix = "", resume = prior.session?.threadId, names = prior.session?.names ?? [], fresh = prior.fresh, changes = prior.changes, resumed = Boolean(resume), result;
-    let visible = false;
+    let visible = "";
     for (let attempt = 0; ; attempt++) {
       let ask, verifying, why, json, releaseStop;
       try {
         if (signal.aborted) throw disconnected();
         const guidance = [warning, fix].filter(Boolean).join("\n\n");
         if (resume) {
-          ask = buildNext(body, { fresh, changes, fix: guidance, tools, names: measured.names, seq: names.length, ...(fresh.length ? newMedia(prior, media, absent) : {}) });
+          ask = buildNext(body, { fresh, changes, fix: guidance, tools, names: measured.names, seq: names.length,
+            unchangedTools: !attempt && prior.session.tools === now.tools, ...(fresh.length ? newMedia(prior, media, absent) : {}) });
           names = [...names, ...ask.files.map((f) => f.name)];
         } else {
           ask = build(body, { measured, fix: guidance, media, missing: absent });
@@ -268,17 +272,19 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
         }
         verifying = ask.marks.length > 0;
         const buffered = tools.length || verifying || format;
+        const emit = (s) => {
+          const text = showable(s, stops);
+          if (text.length > visible.length && text.startsWith(visible)) { visible = text; onText(text); }
+        };
         if (trace) trace.stats.prepareMs ??= trace.elapsed();
         result = await cli.run({
           text: ask.text, files: ask.files, names, model: target, effort, resume, signal, scope,
           beforeSend: tier === "default" ? undefined : () => models.checkSpeed?.(baseId, tier, target),
-          onText: buffered || !onText ? undefined : (s) => {
-            const text = showable(s, stops);
-            if (text) { visible = true; onText(text); }
-          },
+          onText: !buffered && onText ? emit : undefined,
+          onPreview: streamToolText && onText && tools.length && !need && !verifying && !format ? emit : undefined,
           onProgress: buffered ? onProgress : undefined,
-          onStatus(stage) {
-            status?.(stage === "cloud" && prior.recovering && !attempt ? "recovered" : stage);
+          onStatus(stage, limit) {
+            status?.(stage === "cloud" && prior.recovering && !attempt ? "recovered" : stage, limit);
             if (stage === "halting" && canRecover && resume && !attempt && !releaseStop) {
               stopsInFlight.set(slot, new Promise((resolve) => { releaseStop = resolve; }));
             }
@@ -297,6 +303,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
         fix = FIX.cloud; resume = undefined;
         continue;
       } finally {
+        if (!attempt && prior.session) sessions.release(prior.session);
         if (releaseStop) {
           stopsInFlight.delete(slot);
           releaseStop();
@@ -338,6 +345,9 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       // What the model wrote and the client never got; the next turn has to say so.
       const cut = hidden > 0 || calls.length < read.calls.length ? { hidden, kept: shown.length, calls: read.calls.length - calls.length, blocks: verified.answer !== check.text } : undefined;
       const message = { role: "assistant", content: embedAssets(json ?? shown, result.assets) || null, ...(calls.length ? { tool_calls: calls } : {}) };
+      if (visible && !message.content?.startsWith(visible)) {
+        throw new CliError("回答在传输途中改变，已停止，未自动重发。", "answer_changed");
+      }
       // Snapshot what the client was given, so its echo matches next turn — even when parallel calls were cut.
       if (result.threadId) {
         // the definitions the session was really given
@@ -384,35 +394,32 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     const chunk = (delta, finish = null, extra = {}) => put(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`);
     const begin = () => { if (opened) return; opened = true; chunk({ role: "assistant", content: "" }); open(new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" } })); };
     const started = performance.now();
-    let stage = "prepare", updated = started;
-    const status = (value) => { stage = value; updated = performance.now(); };
+    let stage = "prepare", updated = started, limitMs, lastStage, lastNotice;
+    const status = (value, limit) => { stage = value; updated = performance.now(); limitMs = limit; };
     const beat = setInterval(() => {
       if (closed || signal.aborted) return;
       begin();
       put(": waiting\n\n");
     }, 15_000);
-    // Magpie translates reasoning_content to a separate thinking block.
-    // Never mix status messages into assistant text, tool arguments or JSON.
+    // Claude can count thinking deltas as generated tokens while waiting.
+    // Debounce unchanged stages; SSE comments keep the transport open.
     const notify = progressMs && !jsonFormat(body) && setInterval(() => {
       if (closed || signal.aborted || sent) return;
       const now = performance.now(), seconds = Math.round((now - started) / 1000);
+      if (lastStage === stage && now - lastNotice < 59_500) return;
+      lastStage = stage;
+      lastNotice = now;
       const idle = Math.round((now - updated) / 1000);
+      const stalled = idle >= 30 && limitMs != null
+        ? `，无进展 ${idle}${limitMs ? `/${Math.ceil(limitMs / 1000)}` : ""} 秒` : "";
       begin();
-      chunk({ reasoning_content: `[Perplexity] ${stages[stage]} · 已等待 ${seconds} 秒${idle >= 30 ? `，${idle} 秒无新进展` : ""}\n` });
+      chunk({ reasoning_content: `[Perplexity] ${stages[stage]} · ${seconds} 秒${stalled}\n` });
     }, progressMs);
     const grow = (text) => { if (text.length > sent.length && text.startsWith(sent)) { begin(); chunk({ content: text.slice(sent.length) }); sent = text; trace?.visible(); } };
     complete(body, signal, scope, grow, begin, trace, identified, status).then((r) => {
       begin();
       const text = r.message.content ?? "";
-      if (sent.trim() !== text) {
-        if (!text.startsWith(sent)) {
-          const error = new CliError("回答在传输途中改变，已停止，请重试。", "answer_changed");
-          trace?.finish(null, error);
-          put(`data: ${JSON.stringify(failure(error))}\n\n`);
-          return;
-        }
-        chunk({ content: text.slice(sent.length) });
-      }
+      if (sent !== text) chunk({ content: text.slice(sent.length) });
       r.message.tool_calls?.forEach((c, index) => chunk({ tool_calls: [{ index, ...c }] }));
       trace?.finish(r.message);
       chunk({}, r.finish);
