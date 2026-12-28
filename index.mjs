@@ -44,13 +44,14 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
   const cli = createCli({
     bin: own.bin ?? path.join(os.homedir(), ".local/bin/perplexity"), home: own.pplxHome ?? process.env.PPLX_HOME, // unset: the CLI's own default, ~/.perplexity
     configFile: path.join(HERE, "cli-config.toml"),
-    maxConcurrent: own.maxConcurrent ?? 2, timeoutMs: own.timeoutMs ?? 600_000,
+    maxConcurrent: own.maxConcurrent ?? 2, timeoutMs: own.timeoutMs ?? 600_000, lingerMs: own.lingerMs,
     ...(onRun ? { onRun } : {}),
   });
 
   let list, listAt = 0, asking;
-  async function models() {
-    if (list && Date.now() - listAt < 30 * 60_000) return list;
+  const cached = () => { const v = readJson(cacheFile); return Array.isArray(v) && v.length && v.every((m) => typeof m?.id === "string" && Array.isArray(m.efforts)) ? v : null; };
+  async function models(maxAge = 30 * 60_000) {
+    if (list && Date.now() - listAt < maxAge) return list;
     asking ??= cli.json(["computer", "models", "--efforts"]).then((v) => {
       const got = (v.models ?? []).filter((m) => /^[\w.-]+$/.test(m.model ?? "")).map((m) => ({ id: m.model, name: m.label ?? m.model, description: m.description ?? "", efforts: m.efforts ?? [], defaultEffort: m.default_effort }));
       if (!got.length) throw new CliError("The CLI returned no models. / CLI 没有返回模型。", "no_models");
@@ -58,13 +59,19 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
       try { fs.mkdirSync(path.dirname(cacheFile), { recursive: true }); fs.writeFileSync(cacheFile, JSON.stringify(got)); } catch { /* only a cache */ }
       return got;
     }).catch((e) => {
-      const old = list ?? readJson(cacheFile); // the CLI's own last answer, for when it is offline
+      const old = list ?? cached(); // the CLI's own last answer, for when it is offline
       if (!old) throw e;
       list = old; listAt = Date.now() - 29 * 60_000;
       return old;
     }).finally(() => { asking = undefined; });
     return asking;
   }
+  // For a chat turn: the last known list at once. Asking the CLI takes 2-3 seconds, so an old list is renewed in the background.
+  models.quick = () => {
+    const old = list ?? cached();
+    if (old) models().catch(() => {});
+    return old;
+  };
   const modelMap = async () => Object.fromEntries((await models()).map((m) => [m.id, entry(m, maxCharsOf(m.id))]));
 
   // stopOnCredits: once a session is seen to cost credits, send nothing more. The check comes after

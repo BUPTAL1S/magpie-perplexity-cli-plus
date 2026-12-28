@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { judge } from "./guard.mjs";
+import { judge, stepName } from "./guard.mjs";
 
 const PASS = ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"];
 
@@ -32,12 +32,16 @@ export const cliError = (code, detail = "") => {
 };
 
 // The cloud sometimes ends a citation or a claim in its own internal scheme, which no client can open.
+// The lengths are bounded, or an answer stuck repeating "[" would keep the whole host busy for seconds.
 const clean = (s) => s
-  .replace(/\[([^\]\n]*)\]\(pplx:\/\/[^)\s]*\)/g, "$1")
+  .replace(/\[([^\]\n]{0,500})\]\(pplx:\/\/[^)\s]{0,1000}\)/g, "$1")
   .replace(/pplx:\/\/\S+/g, "");
 
-export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, timeoutMs = 600_000, configFile, onRun = () => {} }) {
-  const children = new Set();
+// While the answer still grows, its end may be half a link that `clean` will rewrite: hold that part back.
+const settled = (s) => s.slice(0, -2000) + s.slice(-2000).replace(/(\[[^\]\n]{0,500}(\](\([^)\s]*)?)?|\bp(p(l(x(:\/?)?)?)?)?)$/, "");
+
+export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, timeoutMs = 600_000, lingerMs = 60_000, configFile, onRun = () => {} }) {
+  const children = new Set(), dirs = new Set();
   const waiting = [];
   let active = 0, closed = false;
 
@@ -57,6 +61,16 @@ export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, tim
       child.once("close", (code) => { children.delete(child); done({ code }); });
     });
     child.stdin.on("error", () => {});
+    // "close" waits for everyone holding the pipe, so a helper process left behind would hold the run open
+    child.once("exit", () => {
+      let seen = -1, quiet = 0;
+      const tick = setInterval(() => {
+        quiet = child.stdout.bytesRead === seen ? quiet + 1 : 0;
+        seen = child.stdout.bytesRead;
+        if (quiet >= 3) { child.lines?.close(); child.stdout.destroy(); }
+      }, 300);
+      child.once("close", () => clearInterval(tick));
+    });
     return child;
   };
   // SIGINT makes the CLI ask the server to stop the turn; the rest is for one that hangs.
@@ -101,17 +115,19 @@ export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, tim
     if (signal?.aborted) throw new CliError("客户端已断开。", "client_closed", 499);
     await slot(signal);
     const began = Date.now();
-    let outcome = "error", detail, firstMs;
-    let dir, child, threadId, stopped = false, timer, onAbort;
+    let outcome = "error", detail, firstMs, stoppedBy;
+    let dir, child, threadId, stopped = false, timer, onAbort, linger, cut = false;
     let ended;
     try {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-pplx-cli-"));
+      dirs.add(dir);
       const cwd = path.join(dir, "empty");
       fs.mkdirSync(cwd);
       const assetsDir = path.join(dir, "assets");
       fs.mkdirSync(assetsDir);
       // Generated files land in this folder at turn end and leave with the answer; nothing else may write here.
-      const args = ["computer", "exec", "--json", "--usage", "--verbose=4", "--on-interaction", "fail", `--save-assets=${assetsDir}`, "--timeout", `${Math.ceil(timeoutMs / 1000)}s`];
+      // No --usage: with it the CLI holds the finished turn open for some 40 seconds, waiting for the bill.
+      const args = ["computer", "exec", "--json", "--verbose=4", "--on-interaction", "fail", `--save-assets=${assetsDir}`, "--timeout", `${Math.ceil(timeoutMs / 1000)}s`];
       if (resume) args.push("--resume", resume);
       else args.push("--device", "cloud", "--no-project", "--incognito", "--model", model, ...(effort ? ["--effort", effort] : []));
       for (const f of files) {
@@ -128,29 +144,42 @@ export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, tim
       timer = setTimeout(() => halt(new CliError(`Perplexity 超过 ${Math.round(timeoutMs / 1000)} 秒没有完成，已停止。`, "timeout", 504)), timeoutMs + 5000);
       child.stdin.end(text);
       const answers = new Map(), assets = [];
-      let usage;
-      let failCode;
-      for await (const line of readline.createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+      let failCode, started = false, reads = 0, searched = false;
+      // The turn is over but the CLI stays: give saved files time to arrive, then go on without it.
+      const wait = () => { clearTimeout(linger); linger = setTimeout(() => { cut = true; child.kill("SIGKILL"); }, lingerMs); };
+      child.lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      for await (const line of child.lines) {
         if (failure || !line.trim()) continue;
         let e;
         try { e = JSON.parse(line); } catch { continue; }
-        if (e.type === "session.started") threadId = e.thread_id;
+        if (!e || typeof e !== "object") continue;
+        if (e.type === "session.started") { started = true; threadId = e.thread_id; }
+        if (e.item && !started) {
+          halt(new CliError("安全停止：会话没有说明在哪里运行。插件只允许云端运行。", "device_execution_blocked"));
+          continue;
+        }
         const bad = judge(e, { names, resumed: Boolean(resume), assetsDir });
         if (bad) {
+          stoppedBy ??= stepName(e);
           halt(new CliError(bad.kind === "device" ? `安全停止：${bad.why}。插件只允许云端运行。` : `${bad.why}，已停止；没有采用它的结果。`, bad.kind === "device" ? "device_execution_blocked" : "cloud_tool_used"));
           continue;
         }
         const item = e.item;
+        if (e.type === "item.completed" && item?.kind === "step") {
+          if (item.tool_name === "read" && item.status === "completed") reads++;
+          if (item.tool_name === "grep") searched = true;
+        }
         if (item?.kind === "answer_markdown") {
-          answers.set(item.id, clean(item.markdown ?? ""));
+          const markdown = String(item.markdown ?? "");
+          answers.set(item.id, clean(markdown));
           firstMs ??= Date.now() - began;
-          onText?.([...answers.values()].join("\n\n"));
+          onText?.([...answers].map(([id, text]) => id === item.id && e.type !== "item.completed" ? clean(settled(markdown)) : text).join("\n\n"));
         }
         if (e.type === "turn.completed") ended = "completed";
         if (e.type === "turn.cancelled") ended = "cancelled";
         if (e.type === "turn.failed") { ended = "failed"; failCode ??= e.error?.code ?? (e.status === "exhausted" ? "credits_exhausted" : "turn_failed"); }
+        if (ended) wait();
         if (e.type === "error") { failCode ??= e.code; detail ??= typeof e.error === "string" ? e.error : e.error?.message; }
-        if (e.type === "turn.usage") usage = { credits: e.credits, turnCredits: e.turn_credits, estimated: e.estimated !== false, reads: e.reads };
         if (e.type === "assets.saved") {
           for (const f of e.files ?? []) {
             if (!f?.saved || typeof f.name !== "string" || /[\/\\]/.test(f.name)) continue;
@@ -165,25 +194,28 @@ export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, tim
       if (failure) { stopped = true; throw failure; }
       if (failed) throw new CliError(`找不到或无法启动 Perplexity CLI：${bin}`, "cli_missing", 503);
       if (code === 124) throw new CliError("Perplexity 运行超时，已停止。", "timeout", 504);
-      if (failCode || code !== 0 || ended !== "completed") throw cliError(failCode ?? "turn_incomplete", detail);
+      if (failCode || (code !== 0 && !cut) || ended !== "completed") throw cliError(failCode ?? "turn_incomplete", detail);
       outcome = "ok";
-      return { answer: [...answers.values()].join("\n\n").trim(), threadId, assets, usage };
+      return { answer: [...answers.values()].join("\n\n").trim(), threadId, assets, reads, searched };
     } catch (e) {
       outcome = e.code ?? "error";
       detail = e.detail;
+      e.sent = Boolean(child?.pid); // the cloud may have seen this turn, unless the CLI never started
       throw e;
     } finally {
-      onRun({ at: new Date().toISOString(), model, resumed: Boolean(resume), files: files.length, ms: Date.now() - began, firstMs, outcome, ...(detail && outcome !== "ok" ? { detail } : {}), ...log });
-      clearTimeout(timer);
+      onRun({ at: new Date().toISOString(), model, resumed: Boolean(resume), files: files.length, ms: Date.now() - began, firstMs, outcome, ...(detail && outcome !== "ok" ? { detail } : {}), ...(stoppedBy ? { stoppedBy } : {}), ...log });
+      clearTimeout(timer); clearTimeout(linger);
       signal?.removeEventListener("abort", onAbort);
       // no confirmed end: ask the server once more, by session ID
       if (stopped && threadId && !ended && !closed) json(["computer", "session", "stop", threadId, "-y"], 15_000).catch(() => {});
-      if (dir) fs.rmSync(dir, { recursive: true, force: true });
       release();
+      // a folder that can't be deleted is no reason to lose the answer; it is tried again at exit
+      if (dir) try { fs.rmSync(dir, { recursive: true, force: true }); dirs.delete(dir); } catch { /* later */ }
     }
   }
 
-  const onExit = () => { for (const c of children) c.kill("SIGTERM"); };
+  const sweep = () => { for (const d of dirs) try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* gone with the temp folder */ } };
+  const onExit = () => { for (const c of children) c.kill("SIGTERM"); sweep(); };
   process.once("exit", onExit);
   return {
     json, run,
@@ -192,6 +224,7 @@ export function createCli({ bin, home, maxConcurrent = 2, queueMs = 120_000, tim
       closed = true;
       process.off("exit", onExit);
       await Promise.all([...children].map(stop));
+      sweep();
     },
   };
 }

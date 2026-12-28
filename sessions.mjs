@@ -14,7 +14,10 @@ const sorted = (v) => Array.isArray(v) ? v.map(sorted) : v && typeof v === "obje
 
 // Inline data URLs can be megabytes of noise. Embedded images become their tag — the exact same
 // substitution normalizeMedia makes — so stored replies and client echoes compare equal either way.
-const shrink = (s) => s.replace(/data:([\w/+.-]+);base64,([A-Za-z0-9+/=]{256,})/g, (m, mime, b64) => `data:${mime};base64,<${b64.length}chars:${b64.slice(0, 64)}>`);
+const shrink = (s) => s.replace(/data:([\w/+.-]+);base64,([A-Za-z0-9+/=]{256,})/g, (m, mime, b64) => `data:${mime};base64,<${b64.length}chars:${hash(b64)}>`);
+
+// a request with many images attaches only the newest; that an old one stays out doesn't change its message
+const LEFT_OUT = /(\[\w+ att-[0-9a-f]{8}\.\w+), not attached: [^\]]*\]/g;
 
 function canon(m) {
   const calls = (m.tool_calls ?? []).map((c) => {
@@ -22,7 +25,7 @@ function canon(m) {
     try { a = JSON.stringify(sorted(typeof a === "string" ? JSON.parse(a) : a)); } catch { /* as sent */ }
     return [c.id, c.function?.name, a];
   });
-  return { role: m.role, text: shrink(tagsIn(textOf(m.content).trim())), calls: JSON.stringify(calls), id: m.tool_call_id ?? null };
+  return { role: m.role, text: shrink(tagsIn(textOf(m.content).trim())).replace(LEFT_OUT, "$1]"), calls: JSON.stringify(calls), id: m.tool_call_id ?? null };
 }
 
 export const snapshot = (body, reply) => ({
@@ -73,6 +76,15 @@ function compare(held, now) {
   return { changed };
 }
 
+// Some clients end each request with a passing user message (a memory or context block) and leave it
+// out of the history afterwards, at once or when the tool calls that followed are done. → the held session
+// without that message, or null when there is none: the last user message, with other input before it.
+function withoutPassing(s) {
+  const at = s.msgs.findLastIndex((m) => m.role === "user"), input = ["user", "tool", "function"];
+  if (at < 1 || !input.includes(s.msgs[at - 1].role)) return null;
+  return { ...s, msgs: s.msgs.toSpliced(at, 1), withdrawn: s.msgs[at].text };
+}
+
 // Line diff as hunks, each led by the unchanged line before it. null when too big to work out.
 export function diffLines(before, after) {
   const a = before.split("\n"), b = after.split("\n");
@@ -94,8 +106,19 @@ export function diffLines(before, after) {
   return out.join("\n");
 }
 
-function describe(held, now, changed) {
+function describe(held, now, changed, others) {
   const out = [];
+  if (held.cut) {
+    const { hidden, kept, calls, blocks } = held.cut;
+    out.push(`The client did not get your whole last reply. ${[hidden > 0 && `Its text ended after ${kept} characters, at a stop sequence; the ${hidden} characters from there on were dropped${blocks ? ", tool requests in them included" : ""}.`, calls > 0 && `It takes one tool request at a time, so only the first of your ${calls + 1} tool requests was passed on; the others never ran.`].filter(Boolean).join(" ")} Don't refer to the dropped part as something the client has seen or done.`);
+  }
+  if (others) {
+    out.push(`The conversation went on without you after your last reply. The new messages include ${others} assistant message${others > 1 ? "s" : ""} that did not come from a finished reply of yours in this session; the client has them as part of the conversation. Reply to what comes after the last of them.`);
+  }
+  if (held.withdrawn !== undefined) {
+    const start = held.withdrawn.slice(0, 80).replace(/\s+/g, " ");
+    out.push(`The client withdrew the user message that came last before your reply, or before the tool calls that led to it (${held.withdrawn.length} characters, starting with ${JSON.stringify(start)}). It no longer applies; if a current version exists, it is in the new messages.`);
+  }
   if (held.system !== now.system) {
     const d = diffLines(held.system, now.system);
     if (d === null) return null;
@@ -104,8 +127,9 @@ function describe(held, now, changed) {
   const old = new Map(held.tools.map((t) => [t.name, JSON.stringify(t)]));
   const edited = now.tools.filter((t) => old.get(t.name) !== JSON.stringify(t));
   const gone = held.tools.filter((t) => !now.tools.some((u) => u.name === t.name)).map((t) => t.name);
-  if (edited.length) out.push(`These client tool definitions are new or changed:\n${edited.map((t) => JSON.stringify(t)).join("\n")}`);
-  if (gone.length) out.push(`These client tools no longer exist: ${gone.join(", ")}`);
+  const off = now.tools === held.tools; // no tools this turn: nothing to say about them
+  if (!off && edited.length) out.push(`These client tool definitions are new or changed:\n${edited.map((t) => JSON.stringify(t)).join("\n")}`);
+  if (!off && gone.length) out.push(`These client tools no longer exist: ${gone.join(", ")}`);
   for (const { i, field } of changed) {
     const m = now.msgs[i];
     if (field === "calls") {
@@ -116,7 +140,7 @@ function describe(held, now, changed) {
     // The cloud session already has the original; a mere trim or extension needs a note, not the whole text again.
     if (before && after && (before.startsWith(after) || after.startsWith(before))) {
       const longer = after.length >= before.length;
-      out.push(`Earlier message ${i + 1} (${m.role}): the client ${longer ? "extended" : "shortened"} it (${before.length} → ${after.length} characters). The part you already have still applies${longer ? `; the added tail now reads:\n${after.slice(before.length)}` : "; anything beyond that no longer applies"}.`);
+      out.push(`Earlier message ${i + 1} (${m.role}): the client ${longer ? "extended" : "shortened"} it (${before.length} → ${after.length} characters). The part you already have still applies${longer ? `; the added tail now reads:\n${after.slice(before.length)}` : `; it now ends with ${JSON.stringify(after.slice(-80))}, and what followed no longer applies`}.`);
     } else {
       out.push(`Earlier message ${i + 1} (${m.role}) now reads in full:\n${after || "(empty)"}`);
     }
@@ -127,10 +151,12 @@ function describe(held, now, changed) {
 // Cloud sessions live a day; only the plugin's own memory limited them to one load.
 // The store is gzipped JSON, mode 600, written atomically: it holds conversation text,
 // so it stays on this machine and the README says as much.
+const whole = (s) => typeof s?.threadId === "string" && typeof s.system === "string" && [s.tools, s.names, s.msgs].every(Array.isArray)
+  && s.msgs.every((m) => typeof m?.text === "string" && /^\[.*\]$/s.test(m.calls));
 function readStore(file) {
   try {
     const list = JSON.parse(inflateSync(fs.readFileSync(file)).toString("utf8"));
-    return Array.isArray(list) ? list.filter((s) => s && typeof s.threadId === "string" && Array.isArray(s.msgs)) : [];
+    return Array.isArray(list) ? list.filter(whole) : [];
   } catch { return []; }
 }
 function writeStore(file, held) {
@@ -156,33 +182,52 @@ export function createSessions({ storeFile } = {}) {
       if (!held.length) return { miss: "no_sessions" }; // nothing kept: just loaded, or all expired
       const same = held.filter((s) => s.key === key);
       if (!same.length) return { miss: "other_model_or_effort" };
-      const long = same.filter((s) => s.msgs.length === cut);
-      if (!long.length) return { miss: "no_session_this_length", diff: { cut, held: same.slice(-8).map((s) => s.msgs.length) } };
-      const found = [];
+      // A session may also end earlier: another model answered in between, or that session is gone, and those messages are new to it.
+      // Those of other models can't be used, but may show that a match belongs to another chat.
+      const long = held.flatMap((s) => [s, withoutPassing(s)].filter((was) => was && was.msgs.length <= cut).map((was) => ({ s, was })));
+      const lengths = { cut, held: same.slice(-8).map((s) => s.msgs.length) };
+      if (!long.some(({ s }) => s.key === key)) return { miss: "no_session_this_length", diff: lengths };
+      const found = [], fits = [];
       let near, used = false;
-      for (const s of long) {
-        const { stop, changed } = compare(s.msgs, now.msgs);
-        if (stop) { if (!near || stop.i > near.i) near = stop; }
-        else if (s.used) used = true;
-        else found.push({ s, changed, cost: new Set(changed.map((c) => c.i)).size + (s.system === now.system ? 0 : 1) });
+      for (const { s, was } of long) {
+        const { stop, changed } = compare(was.msgs, now.msgs), end = was.msgs.length;
+        if (stop) { if (s.key === key && (!near || stop.i > near.i)) near = stop; continue; }
+        const cost = new Set(changed.map((c) => c.i)).size + (s.system === now.system ? 0 : 1) + (was === s ? 0 : 1);
+        fits.push({ s, end, cost });
+        if (s.key !== key) continue;
+        if (s.used) used ||= end === cut;
+        else found.push({ s, was, changed, end, cost });
       }
-      if (!found.length) return used ? { miss: "already_taken" } : { miss: "history_differs", diff: near };
-      found.sort((a, b) => a.cost - b.cost || b.s.at - a.s.at);
-      const [best, next] = found;
-      if (best.cost) {
-        // Without a tool call ID or a real reply to go by, two chats can look alike: don't guess.
-        const distinct = best.s.msgs.some((m) => m.calls !== "[]") || best.s.msgs.reduce((n, m) => n + (m.role === "assistant" ? m.text.length : 0), 0) >= 20;
-        if (!distinct || next?.cost === best.cost) return { miss: "ambiguous" };
-      }
-      const changes = describe(best.s, now, best.changed);
-      const whole = now.system.length + now.msgs.reduce((n, m) => n + m.text.length, 0);
+      if (!found.length) return used ? { miss: "already_taken" } : near ? { miss: "history_differs", diff: { ...near, cut, lengths: lengths.held } } : { miss: "no_session_this_length", diff: lengths };
+      found.sort((a, b) => b.end - a.end || a.cost - b.cost || b.s.at - a.s.at);
+      // Only the best one counts: when it is doubtful, a worse one is no better.
+      const { s, was, changed, end, cost } = found[0];
+      // Without a tool call ID or a real reply to go by, two chats can look alike: don't guess. Only our own call
+      // IDs prove whose session it is. Two chats can get the same words back, however long, so without that proof
+      // every message must be the same, and no other session may fit, not even one already handed out. With it,
+      // none may fit as well or better: a chat copied in the client shares the IDs.
+      const proven = s.msgs.some((m) => callsOf(m).some(([id]) => OURS.test(id)));
+      const said = s.msgs.reduce((n, m) => n + (m.role === "assistant" ? Buffer.byteLength(m.text) : 0), 0);
+      const doubtful = was !== s || (s.system !== now.system && !alike(s.system, now.system));
+      const distinct = proven || (!changed.length && (s.msgs.some((m) => m.calls !== "[]") || said >= (doubtful ? 200 : 20)));
+      const rival = fits.some((f) => f.s !== s && f.end === end && (!proven || (cost && f.cost <= cost)));
+      if ((cost && !distinct) || rival) return { miss: "ambiguous" };
+      // with most of the conversation new to it, an old session saves nothing
+      const size = (msgs) => msgs.reduce((n, m) => n + m.text.length + m.calls.length, 0), whole = now.system.length + size(now.msgs);
+      if (end < cut && size(now.msgs.slice(end)) > whole / 2) return { miss: "too_far_behind" };
+      const changes = describe(was, body.tool_choice === "none" ? { ...now, tools: was.tools } : now, changed, now.msgs.slice(end, cut).filter((m) => m.role === "assistant").length);
       if (changes === null || (changes.length > 8_000 && changes.length > whole / 2)) return { miss: "too_much_changed" };
-      best.s.used = true;
+      s.used = true;
       persist(); // a handed-out session stays taken even across a reload
-      return { session: best.s, fresh: talk.slice(cut), changes, changed: best.changed.length ? best.changed.slice(0, 8) : undefined };
+      // counts only, for the log
+      const how = { ...(end < cut ? { behind: cut - end } : {}), ...(was === s ? {} : { withdrawn: was.withdrawn.length }) };
+      return { session: s, fresh: talk.slice(end), changes, changed: changed.length ? changed.slice(0, 8) : undefined, how: Object.keys(how).length ? how : undefined };
     },
-    put(key, body, reply, threadId, names) {
-      held.push({ key, threadId, names, at: Date.now(), ...snapshot(body, reply) });
+    // The turn it was handed out for was never sent, so the session is as it was.
+    giveBack(s) { s.used = false; persist(); },
+    // `tools`: the definitions the session was really given. `cut`: what of the reply the client never got, as counts.
+    put(key, body, reply, threadId, names, { tools = toolsOf(body.tools), cut } = {}) {
+      held.push({ key, threadId, names, at: Date.now(), ...snapshot(body, reply), tools, ...(cut ? { cut } : {}) });
       if (held.length > SESSIONS) held.splice(Math.max(0, held.findIndex((s) => s.used)), 1);
       persist();
     },

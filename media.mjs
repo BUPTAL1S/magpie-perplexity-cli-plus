@@ -1,21 +1,22 @@
 // Turns media parts of OpenAI messages into CLI attachments: images land as vision input,
 // documents, audio and video are ingested by the cloud's own file reading.
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { lookup } from "node:dns/promises";
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { BlockList, isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 
 const EXT = {
+  __proto__: null, // a type such as "constructor" is not one
   "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp", "image/gif": "gif", "image/bmp": "bmp", "image/x-bmp": "bmp", "image/heic": "heic", "image/heif": "heif", "image/tiff": "tiff", "image/avif": "avif",
   "application/pdf": "pdf",
   "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/m4a": "m4a", "audio/x-m4a": "m4a", "audio/mp4": "m4a", "audio/aac": "aac", "audio/ogg": "ogg", "audio/flac": "flac", "audio/webm": "webm",
   "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm", "video/x-matroska": "mkv", "video/x-msvideo": "avi", "video/mpeg": "mpeg",
 };
-const BY_EXT = Object.fromEntries(Object.entries(EXT).map(([mime, ext]) => [ext, mime]));
+const BY_EXT = Object.assign(Object.create(null), Object.fromEntries(Object.entries(EXT).map(([mime, ext]) => [ext, mime])));
 const KIND = (ext) => ext === "pdf" ? "document" : /^mp3|wav|m4a|aac|ogg|flac$/.test(ext) ? "audio" : /^mp4|mov|webm|mkv|avi|mpeg$/.test(ext) ? "video" : "image";
-export const MAX_BYTES = 20 * 1024 * 1024, MAX_PER_TURN = 24, FETCH_MS = 15_000; // uploads cap at 25 MiB per file
+export const MAX_BYTES = 20 * 1024 * 1024, MAX_PER_TURN = 24, FETCH_MS = 15_000, FETCH_ALL_MS = 45_000; // uploads cap at 25 MiB per file
 export const hash10 = (buf) => createHash("sha256").update(buf).digest("hex").slice(0, 10);
 
 const sniff = (buf) =>
@@ -24,13 +25,15 @@ const sniff = (buf) =>
       : buf.length > 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP" ? "image/webp"
         : buf.length > 6 && buf.toString("ascii", 0, 3) === "GIF" ? "image/gif"
           : buf.length > 5 && buf.toString("ascii", 0, 5) === "%PDF-" ? "application/pdf"
-            : buf.length > 12 && buf.toString("ascii", 4, 8) === "ftyp" ? (buf.toString("ascii", 8, 12).startsWith("qt") ? "video/quicktime" : "video/mp4")
+            : buf.length > 12 && buf.toString("ascii", 4, 8) === "ftyp" ? (/^(hei[cx]|hev[cx]|mif1|msf1)$/.test(buf.toString("ascii", 8, 12)) ? "image/heic" : /^avi[fs]$/.test(buf.toString("ascii", 8, 12)) ? "image/avif" : buf.toString("ascii", 8, 11) === "M4A" ? "audio/mp4" : buf.toString("ascii", 8, 12).startsWith("qt") ? "video/quicktime" : "video/mp4")
               : buf.length > 2 && buf.toString("ascii", 0, 2) === "BM" ? "image/bmp"
                 : buf.length > 3 && buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 ? "audio/mpeg"
-                  : buf.length > 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WAVE" ? "audio/wav" : null;
+                  : buf.length > 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WAVE" ? "audio/wav"
+                    : buf.length > 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "AVI " ? "video/x-msvideo"
+                      : { ID3: "audio/mpeg" }[buf.toString("latin1", 0, 3)] ?? { OggS: "audio/ogg", fLaC: "audio/flac", "II*\0": "image/tiff", "MM\0*": "image/tiff", "\x1aE\xdf\xa3": buf.includes("webm") ? "video/webm" : "video/x-matroska" }[buf.toString("latin1", 0, 4)] ?? null;
 
 function dataUrl(url) {
-  const m = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(url ?? "");
+  const m = /^data:([^;,]*)(?:;(?!base64,)[^;,]*)*(;base64)?,(.*)$/s.exec(url ?? "");
   if (!m) return null;
   try {
     const raw = m[2] ? Buffer.from(m[3].replace(/\s/g, ""), "base64") : Buffer.from(decodeURIComponent(m[3]), "utf8");
@@ -38,18 +41,87 @@ function dataUrl(url) {
   } catch { return null; }
 }
 
-function curl(url) {
-  // curl, not fetch: it honors the proxy variables this process inherited, which Node's fetch ignores.
-  const tmp = path.join(os.tmpdir(), `mpc-img-${process.pid}-${Math.random().toString(36).slice(2)}`);
-  try {
-    execFileSync("/usr/bin/curl", ["-sfL", "--max-time", String(Math.ceil(FETCH_MS / 1000)), "-o", tmp, url], { stdio: ["ignore", "ignore", "ignore"], timeout: FETCH_MS + 5000 });
-    const buf = fs.readFileSync(tmp);
-    return buf.length ? { buf } : { err: "empty_response" };
-  } catch { return { err: "fetch_failed" }; }
-  finally { fs.rmSync(tmp, { force: true }); }
+// Addresses an image link has no business reaching: this computer, its network, and what isn't a public host.
+const PRIVATE = new BlockList();
+for (const [net, bits] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16], ["224.0.0.0", 3]]) PRIVATE.addSubnet(net, bits, "ipv4");
+for (const [net, bits] of [["::", 96], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8]]) PRIVATE.addSubnet(net, bits, "ipv6");
+// Local proxies hand out these for every public name, so only a link that spells one out is refused.
+const STAND_IN = new BlockList();
+STAND_IN.addSubnet("198.18.0.0", 15, "ipv4");
+STAND_IN.addSubnet("2001:2::", 48, "ipv6");
+
+// What a lying DNS server gives for public names; no address of another machine here.
+const NOWHERE = new BlockList();
+for (const [net, bits] of [["0.0.0.0", 8], ["127.0.0.0", 8], ["224.0.0.0", 3]]) NOWHERE.addSubnet(net, bits, "ipv4");
+NOWHERE.addSubnet("::", 96, "ipv6");
+const LOCAL_NAME = /^[^.]*$|\.(localhost|local|lan|internal|intranet|home|home\.arpa)$/i;
+const hostOf = (url) => new URL(url).hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+
+// The proxy the environment names for this URL, if any. Decided here and handed to curl, so both always agree.
+export function proxyFor(url, env = process.env) {
+  const get = (name) => env[name] || env[name.toUpperCase()], host = hostOf(url).toLowerCase();
+  const direct = (get("no_proxy") ?? "").toLowerCase().split(/[\s,]+/).filter(Boolean).some((n) => n === "*" || host === n.replace(/^\*?\./, "") || host.endsWith(`.${n.replace(/^\*?\./, "")}`));
+  // the proxy looks names up itself, also the kinds that would leave it to this computer
+  return direct ? undefined : (get(new URL(url).protocol === "https:" ? "https_proxy" : "http_proxy") || get("all_proxy"))?.replace(/^socks5:/i, "socks5h:").replace(/^socks4:/i, "socks4a:");
 }
 
-async function readPart(url) {
+// → the addresses this URL may be fetched from, or null when any of them is private. Empty: a proxy looks the
+// name up. Local DNS may fail or lie then, so it can only rule a name out, by placing it on this network.
+export async function fetchable(url, { env, look = (host) => lookup(host, { all: true }) } = {}) {
+  const host = hostOf(url), literal = isIP(host), type = ({ family }) => family === 6 ? "ipv6" : "ipv4";
+  if (literal) { const at = { address: host, family: literal }; return PRIVATE.check(host, type(at)) || STAND_IN.check(host, type(at)) ? null : [host]; }
+  if (LOCAL_NAME.test(host)) return null;
+  if (proxyFor(url, env)) {
+    let timer;
+    const found = await Promise.race([Promise.resolve(look(host)).catch(() => []), new Promise((r) => { timer = setTimeout(r, 2000, []); })]);
+    clearTimeout(timer);
+    return found.some((f) => PRIVATE.check(f.address, type(f)) && !NOWHERE.check(f.address, type(f))) ? null : [];
+  }
+  const found = await look(host);
+  return found.length && !found.some((f) => PRIVATE.check(f.address, type(f))) ? found.map((f) => f.address) : null;
+}
+
+// curl, not fetch: it honors the proxy variables this process inherited, which Node's fetch ignores.
+// One hop at a time, tied to the addresses just checked; the body stays in memory, up to the size cap.
+function hop(url, addresses, ms, signal, env = process.env) {
+  const { hostname, port, protocol } = new URL(url), at = port || (protocol === "https:" ? 443 : 80);
+  const proxy = proxyFor(url, env), pin = !addresses.length || isIP(hostname.replace(/^\[|\]$/g, "")) ? [] : ["--resolve", `${hostname}:${at}:${addresses.map((a) => a.includes(":") ? `[${a}]` : a).join(",")}`];
+  // through the environment, because a proxy URL may hold a password
+  const vars = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_proxy$/i.test(k))), ...(proxy ? { all_proxy: proxy } : {}) };
+  return new Promise((done) => {
+    const child = spawn("/usr/bin/curl", ["-q", "-s", "--globoff", "--proto", "=http,https", "--max-time", String(Math.ceil(ms / 1000)), ...pin, "-w", "%{stderr}%{http_code} %{redirect_url}", url], { env: vars, stdio: ["ignore", "pipe", "pipe"], signal, killSignal: "SIGKILL" });
+    const got = [];
+    let size = 0, said = "";
+    child.stdout.on("data", (d) => { size += d.length; if (size > MAX_BYTES) { got.length = 0; child.kill("SIGKILL"); } else got.push(d); });
+    child.stderr.setEncoding("utf8").on("data", (d) => { said += d; });
+    child.once("error", () => done({ err: "fetch_failed" }));
+    child.once("close", (exit) => {
+      const [, code, next] = /^(\d{3}) (.*)$/s.exec(said) ?? [];
+      if (size > MAX_BYTES) done({ err: "too large" });
+      else if (exit !== 0) done({ err: "fetch_failed" });
+      else if (/^3/.test(code) && next) done({ next });
+      else done(!/^2/.test(code) ? { err: "fetch_failed" } : size ? { buf: Buffer.concat(got) } : { err: "empty_response" });
+    });
+  });
+}
+
+async function download(url, { look, env, allow = (u) => fetchable(u, { env, look }), signal, until }) {
+  try {
+    until = Math.min(until, Date.now() + FETCH_MS);
+    for (let i = 0; i < 6; i++) {
+      const left = until - Date.now();
+      if (left <= 0 || signal?.aborted || !/^https?:\/\//i.test(url)) break;
+      const addresses = await allow(url);
+      if (!addresses) return { err: "private_address" };
+      const got = await hop(new URL(url).href, addresses, left, signal, env);
+      if (!got.next) return got;
+      url = got.next;
+    }
+  } catch { /* no such host, or not a URL */ }
+  return { err: "fetch_failed" };
+}
+
+async function readPart(url, options) {
   if (typeof url !== "string" || !url) return { err: "empty_url" };
   if (url.startsWith("data:")) {
     const d = dataUrl(url);
@@ -57,9 +129,16 @@ async function readPart(url) {
     return { buf: d.raw, mime: d.mime };
   }
   if (url.startsWith("file:")) {
-    try { return { buf: fs.readFileSync(fileURLToPath(url)) }; } catch { return { err: "file_unreadable" }; }
+    try {
+      const file = fileURLToPath(url), stat = fs.statSync(file); // a device or a pipe could be read forever
+      if (!stat.isFile()) return { err: "file_unreadable" };
+      if (stat.size > MAX_BYTES) return { err: "too large" };
+      // its own bytes have to say it is media: a name given in the request proves nothing
+      const buf = fs.readFileSync(file);
+      return { buf, mime: sniff(buf) ?? "unknown", local: true };
+    } catch { return { err: "file_unreadable" }; }
   }
-  if (/^https?:\/\//i.test(url)) return curl(url);
+  if (/^https?:\/\//i.test(url)) return download(url, options);
   return { err: "unsupported_url" };
 }
 
@@ -86,73 +165,86 @@ function* mediaParts(messages) {
   }
 }
 
+const OVER = `, not attached: too many, at most ${MAX_PER_TURN} per request`;
 const tagWord = { image: "image", audio: "audio", video: "video", document: "file" };
 
 // Embedded generated images come back as markdown data URLs. They are pixels, not text:
 // they rejoin the attachments and the text keeps a stable tag, so a restarted session sends vision again.
-const EMBEDDED = /!\[[^\]\n]*\]\((data:([\w/+.-]+);base64,([A-Za-z0-9+/=\s]+))\)/g;
+const LINKED = /(?<!!)\[([^\]\n]{0,500})\]\((data:application\/octet-stream;base64,([A-Za-z0-9+/=]+))\)/g; // other generated files, as chat.mjs links them
+const EMBEDDED = /!\[[^\]\n]{0,500}\]\((data:([\w/+.-]+);base64,([A-Za-z0-9+/=\s]+))\)/g;
 
 // Same image, same tag, wherever it appears: canon() uses this too, so stored and echoed forms compare equal.
 export function tagsIn(text, collect) {
-  if (typeof text !== "string" || !text.includes("data:image/")) return text;
-  return text.replace(EMBEDDED, (whole, url, mime) => {
+  if (typeof text !== "string" || !text.includes(";base64,")) return text;
+  return text.replace(LINKED, (whole, name, url, b64) => {
+    const mime = BY_EXT[name.split(".").at(-1).toLowerCase()], buf = Buffer.from(b64, "base64");
+    if (!mime || !buf.length || buf.length > MAX_BYTES) return `[generated file ${name}, contents not included]`;
+    const key = hash10(buf);
+    const out = collect?.(buf, mime, key) === false;
+    return `[${tagWord[KIND(EXT[mime])]} att-${key.slice(0, 8)}.${EXT[mime]}${out ? OVER : ""}]`;
+  }).replace(EMBEDDED, (whole, url, mime) => {
     if (!EXT[(mime ?? "").toLowerCase()]) return whole;
     let buf;
     try { buf = Buffer.from(url.slice(url.indexOf(",") + 1).replace(/\s/g, ""), "base64"); } catch { return whole; }
     if (!buf.length || buf.length > MAX_BYTES) return whole;
     const key = hash10(buf);
-    collect?.(buf, mime.toLowerCase(), key);
-    return `[image att-${key.slice(0, 8)}.${EXT[mime.toLowerCase()]}]`;
+    const out = collect?.(buf, mime.toLowerCase(), key) === false;
+    return `[image att-${key.slice(0, 8)}.${EXT[mime.toLowerCase()]}${out ? OVER : ""}]`;
   });
 }
 
 // → { messages: copy with tags in place of media parts, media: [{name, buf, hash, mime, kind}], notes }
 // Tags look like `[image att-ab12cd34.png]` so session matching stays stable across turns.
-export async function normalizeMedia(messages) {
+export async function normalizeMedia(messages, { allow, look, env, signal } = {}) {
   const parts = [];
   for (const part of mediaParts(messages)) parts.push(part);
   for (const p of parts) if (p.dataUrlInline) p.url = p.dataUrlInline;
-  const hasEmbedded = messages?.some((m) => (typeof m.content === "string" ? m.content : (Array.isArray(m.content) ? m.content.map((p) => p?.text ?? "").join("") : "")).includes("data:image/"));
+  const hasEmbedded = messages?.some((m) => (typeof m.content === "string" ? m.content : (Array.isArray(m.content) ? m.content.map((p) => p?.text ?? "").join("") : "")).includes(";base64,"));
   const media = [], notes = [];
-  if (!parts.length && !hasEmbedded) return { messages, media, notes };
-  const byHash = new Map();
+  if (!parts.length && !hasEmbedded) return { messages, media, notes, missing: [] };
+  const byHash = new Map(), missing = new Map();
   const collect = (buf, mime, key) => {
     if (!byHash.has(key) && byHash.size < MAX_PER_TURN) {
       const ext = EXT[mime];
       const name = `att-${key.slice(0, 8)}.${ext}`;
       byHash.set(key, { name, buf, hash: key, mime, kind: KIND(ext) });
       media.push(byHash.get(key));
-    }
+    } else if (!byHash.has(key)) missing.set(key, { name: `att-${key.slice(0, 8)}.${EXT[mime]}` });
+    return byHash.has(key);
   };
   const tagOf = new Map(); // "mi:pi" → tag text
-  for (const { mi, pi, url, filename } of parts) {
+  const until = Date.now() + FETCH_ALL_MS, read = new Map();
+  // newest first, so that the limit costs the oldest ones
+  for (const { mi, pi, url, filename } of parts.toReversed()) {
     let tag;
-    const got = await readPart(url);
-    if (got.err) tag = `[media part omitted: unreadable (${got.err})]`;
+    const full = byHash.size >= MAX_PER_TURN;
+    const got = read.get(url) ?? (full && /^https?:/i.test(url) ? { err: "too many" } : await readPart(url, { allow, look, env, signal, until }));
+    read.set(url, got);
+    if (got.err === "too large" || got.err === "too many") tag = `[media part omitted: ${got.err}]`;
+    else if (got.err) tag = `[media part omitted: unreadable (${got.err})]`;
     else {
       let mime = EXT[got.mime?.toLowerCase()] ? got.mime.toLowerCase() : sniff(got.buf);
       // a filename the client gave can settle an unknown or generic type
-      if (!mime && filename && BY_EXT[filename.split(".").at(-1)?.toLowerCase()]) mime = BY_EXT[filename.split(".").at(-1).toLowerCase()];
+      if (!mime && !got.local && filename && BY_EXT[filename.split(".").at(-1)?.toLowerCase()]) mime = BY_EXT[filename.split(".").at(-1).toLowerCase()];
       if (got.buf.length > MAX_BYTES) tag = `[media part omitted: too large (${Math.round(got.buf.length / 1048576)} MB)]`;
       else if (!mime || !EXT[mime]) tag = `[media part omitted: unsupported type ${got.mime || "unknown"}]`;
       else {
         const key = hash10(got.buf);
         collect(got.buf, mime, key);
-        const file = byHash.get(key);
-        tag = `[${tagWord[file.kind] ?? "media"} ${file.name}]`;
+        tag = `[${tagWord[KIND(EXT[mime])]} att-${key.slice(0, 8)}.${EXT[mime]}${byHash.has(key) ? "" : OVER}]`;
         if (url.startsWith("http")) notes.push(`fetched:${key}`);
       }
     }
     tagOf.set(`${mi}:${pi}`, tag);
   }
-  const copy = messages.map((m, mi) => {
+  const copy = messages.map((m, mi) => [m, mi]).reverse().map(([m, mi]) => {
     if (typeof m.content === "string") {
       const text = tagsIn(m.content, collect);
       return text === m.content ? m : { ...m, content: text };
     }
     if (!Array.isArray(m.content)) return m;
     const tagged = m.content.some((p, pi) => tagOf.has(`${mi}:${pi}`));
-    const embedded = m.content.some((p) => typeof p?.text === "string" && p.text.includes("data:image/"));
+    const embedded = m.content.some((p) => typeof p?.text === "string" && p.text.includes(";base64,"));
     if (!tagged && !embedded) return m;
     return { ...m, content: m.content.map((p, pi) => {
       if (tagOf.has(`${mi}:${pi}`)) return { type: "text", text: tagOf.get(`${mi}:${pi}`) };
@@ -162,6 +254,7 @@ export async function normalizeMedia(messages) {
       }
       return p;
     }) };
-  });
-  return { messages: copy, media, notes };
+  }).reverse();
+  media.reverse();
+  return { messages: copy, media, notes, missing: [...missing.values()] };
 }

@@ -14,7 +14,7 @@ function lenient(text) {
 }
 
 function parse(text) {
-  const t = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  const t = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/, "");
   for (const s of [t, lenient(t)]) {
     try { return JSON.parse(s); } catch { /* next */ }
   }
@@ -29,7 +29,7 @@ const TYPE_OK = { integer: (v) => typeof v === "number" && Number.isInteger(v), 
 
 function coerce(value, type) {
   // Models often quote primitives inside JSON strings; nudge them back when the conversion is lossless.
-  if (type === "integer" && typeof value === "string" && /^-?\d+$/.test(value.trim())) return Number(value.trim());
+  if (type === "integer" && typeof value === "string" && /^-?\d+$/.test(value.trim()) && Number.isSafeInteger(Number(value))) return Number(value.trim());
   if (type === "number" && typeof value === "string" && /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value.trim())) return Number(value.trim());
   if (type === "boolean" && /^(true|false)$/.test(String(value).trim())) return value === "true" || value.trim?.() === "true";
   if ((type === "object" || type === "array") && typeof value === "string") {
@@ -53,9 +53,9 @@ export function validate(args, schema, path = "") {
   if (TYPE_OK.object(out)) {
     const props = schema.properties ?? {};
     const copy = { ...out };
-    for (const key of schema.required ?? []) if (!(key in copy)) errors.push(`missing ${path ? `${path}.` : ""}${key}`);
+    for (const key of Array.isArray(schema.required) ? schema.required : []) if (!Object.hasOwn(copy, key)) errors.push(`missing ${path ? `${path}.` : ""}${key}`);
     for (const [key, sub] of Object.entries(props)) {
-      if (!(key in copy) || !sub || typeof sub !== "object") continue;
+      if (!Object.hasOwn(copy, key) || !sub || typeof sub !== "object") continue;
       const r = validate(copy[key], sub, path ? `${path}.${key}` : key);
       copy[key] = r.args;
       errors.push(...r.errors);
@@ -84,22 +84,36 @@ function toCall(value, tools) {
   return { call: { id: `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`, type: "function", function: { name: tool.name, arguments: JSON.stringify(check.args) } } };
 }
 
+// Hides the tags an answer only talks about, keeping every length: a bare tag, or tags around an ellipsis, alone in
+// backticks. A tag that names a tool, holds anything else, or has a body after it is a request, whole or damaged.
+const TAGS = /(?<!`)`(?:<\/?(?:tool_calls?|function_calls?|invoke)(?: name="(?:\.{3}|…)")?>\s*(?:(?:\.{3}|…)\s*)?)+`(?![`\w])/gi;
+export function hideTalk(answer, tools) {
+  if (answer.includes("\uE000")) return answer; // the stand-in must not be in it already
+  const named = (s) => tools.some((t) => new RegExp(`(?<![\\w-])${t.name.replace(/[^\w]/g, "\\$&")}(?![\\w-])`, "i").test(s));
+  return answer.replace(TAGS, (span, at) => {
+    const after = answer.slice(at + span.length), close = after.search(/`<\/(tool_call|function_call|invoke)/i);
+    if (/^[`\s]*(json|xml)?\s*[{[<]/i.test(after) || (!span.startsWith("`</") && !span.includes("</") && close >= 0 && named(after.slice(0, close)))) return span;
+    return span.replaceAll("<", "\uE000");
+  });
+}
+
 // → { calls, text, broken }. One damaged block fails the whole reply: half a batch is worse than a retry.
 // Two blocks with the same name and same arguments are one call — parallel-execution clients would run it twice.
 export function readCalls(answer, tools) {
-  if (!tools.length) return { calls: [], text: answer };
+  // no tools this turn: a written-out request still must not show as text
+  if (!tools.length) return /<tool_call>\s*(```\w*\s*)?[[{]/i.test(answer) ? { calls: [], text: "", broken: "no client tools are available this turn" } : { calls: [], text: answer };
   const OPEN = "<tool_call>", CLOSE = "</tool_call>";
-  const calls = [];
+  const calls = [], hidden = hideTalk(answer, tools);
   let text = "", at = 0;
   for (;;) {
-    const start = answer.indexOf(OPEN, at);
-    if (start < 0) { text += answer.slice(at); break; }
-    text += answer.slice(at, start);
+    const start = hidden.indexOf(OPEN, at);
+    if (start < 0) { text += hidden.slice(at); break; }
+    text += hidden.slice(at, start);
     const from = start + OPEN.length;
     // an argument may itself hold the closing tag, so try each one
-    let value, end = answer.indexOf(CLOSE, from);
+    let value, end = hidden.indexOf(CLOSE, from);
     const first = end;
-    while (end >= 0 && (value = parse(answer.slice(from, end))) === undefined) end = answer.indexOf(CLOSE, end + 1);
+    while (end >= 0 && (value = parse(answer.slice(from, end))) === undefined) end = hidden.indexOf(CLOSE, end + 1);
     if (value === undefined && first < 0 && (value = parse(answer.slice(from))) !== undefined) end = answer.length;
     if (value === undefined) return { calls: [], text: "", broken: first < 0 ? "the block was cut off" : "the block was not valid JSON" };
     for (const v of Array.isArray(value) ? value : [value]) {
@@ -108,7 +122,13 @@ export function readCalls(answer, tools) {
       if (!calls.some((c) => c.function.name === r.call.function.name && c.function.arguments === r.call.function.arguments)) calls.push(r.call);
     }
     at = end + CLOSE.length;
+    text += "\0"; // where a block stood, so the fence or wrapper around it goes too
   }
-  if (!calls.length && /<\/?tool_calls?\b|<function_calls?>|<invoke\b/.test(text)) return { calls: [], text: "", broken: "the block used another format" };
-  return { calls, text: text.trim() };
+  if (calls.length) {
+    text = text.replace(/\0(\s*<\/tool_call>)+/g, "\0").replace(/<tool_calls>\s*((?:\0\s*)+)<\/tool_calls>/g, "$1")
+      .replace(/```[\w-]*\s*((?:\0\s*)+)```/g, "$1").replace(/`(\0+)`/g, "$1").replaceAll("\0", "");
+  }
+  const bodied = hidden !== answer && [...text.matchAll(/"name"\s*:\s*"([^"]*)"/g)].some(([, name]) => tools.some((t) => t.name === name));
+  if (bodied || /<\/?tool_calls?\b|<\/?function_calls?>|<\/?invoke\b/i.test(text)) return { calls: [], text: "", broken: "the block used another format" };
+  return { calls, text: hidden === answer ? text.trim() : text.trim().replaceAll("\uE000", "<") };
 }
