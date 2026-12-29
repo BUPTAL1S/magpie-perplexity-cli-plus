@@ -70,11 +70,19 @@ magpie claude perplexity-cli/pplx_asi_gpt_6_2_sol
 
 网关模式使用独立配置，原有对话可能暂时不可见。切回原登录方式并重启即可恢复。详见 [Magpie 的 Claude Desktop 指南](https://usemagpie.ai/docs/zh/claude-desktop)。
 
+## 在原会话使用 `/compact`
+
+在 Claude Code 或 Desktop 的 Code 标签页输入 `/compact`。Claude 自己写入压缩边界，下一轮仍使用客户端提供的工具和权限审批。插件只处理这次模型请求，不改写 Claude 的会话文件。
+
+- 本机主会话发送完整的原生纯文本压缩模板时，插件将用户要求、助手进展和工具记录放在压缩指令旁。超过正文容量的历史和工具定义作为参考附件；续接时，已发送的部分仍留在原云端线程。模型无须先逐页抄写 `READ:` 校验码。普通长对话仍校验附件。
+- 模型返回完整的 `<summary>` 时，插件只交付摘要，里面的历史工具示例不会执行。若已完成的回答缺少完整摘要，插件可从本次请求生成标有“本地对话摘录”的接续记录。默认模式下遇到设备切换，插件先停止，再核对账号、隐身线程、模型、推理强度和取消状态；确认取消后才可使用本地摘录。不会将被拒绝的回答或云端操作结果写进摘录。
+- **摘录会省略细节。** 长消息只保留部分内容，工具记录主要保留名称、目标和回传状态，不能据此断定操作成功。继续修改前应核实文件和待办事项。压缩请求仍可能上传附件和消耗额度。摘录不会补发新的模型请求；断网、用户取消、要求授权或无法核实停止状态时仍返回错误。
+
 ## 中止后继续
 
 点中止后可以留在当前 Claude 对话里，保持账号、模型、速度和推理强度不变，发送下一条指令。例如：「继续上次的任务，先检查已经完成的修改，避免重复执行。」中止不会撤销客户端已经执行的工具操作。
 
-- **恢复上一次完成的进度。** 如果有明确的 Magpie 会话标识和匹配的历史快照，插件会等待上一轮停止请求完成，核实账号，再用 `computer session show` 检查对应的云端会话。确认取消且模型和推理强度匹配后，续接原线程，并说明未完成的请求已作废，以客户端当前提供的消息和工具结果为准。v0.8 遗留的已用快照也会经过这项检查。
+- **恢复上一次完成的进度。** 如果有明确的 Magpie 会话标识和匹配的历史快照，插件会等待上一轮停止请求完成，核实账号，再用 `computer session show` 检查对应的云端会话。确认原隐身线程已取消且模型和推理强度匹配后，续接原线程，并说明未完成的请求已作废，以客户端当前提供的消息和工具结果为准。续接时拦下云端命令导致的中止，以及 v0.8 遗留的已用快照，也会经过这项检查。单凭停止请求已发出不能恢复。
 - **隔一段时间继续。** 有会话标识的正常快照默认最多保留 24 小时的续接资格；确认中止的恢复期限仍为上次完成回答后两小时。间隔超过一小时、Desktop 更换 ID 或工作目录发生变化时，插件会核对账号，再用 `computer session show` 确认原线程已完成、处于隐身模式且模型和推理强度匹配。已过期的线程需重建；网络故障或状态未确认时暂停发送。
 - **在原 Claude 对话里继续。** Windows 的 Claude Desktop Code 标签页有时会为同一个对话分配新 ID。仅在本机有直接关联且完整历史与上一轮匹配时续接。如果工具将工作目录切到项目内的子目录，插件也会核实 Desktop 的目录记录和工具结果。首轮就中止、切换账号、退回更早的消息或没有可用快照时，可能需要在同一 Claude 对话里重新上传历史。
 - **等待时查看进度。** 流式请求默认等 15 秒后在思考区提示当前阶段，阶段和计数不变时约每分钟提醒一次。长文本会显示计划页数、完成的读取次数和重新读取原因。一次读取可能只覆盖部分页面，重复读取也会计数。`[Perplexity]` 表示插件状态，客户端可能将提示计入实时 token 计数，也可能折叠这个区域。此计数无法代表云端生成速度或账单。提示不会拼进回答正文、工具参数或结构化 JSON。非流式请求没有实时提示。
@@ -156,6 +164,8 @@ $env:PPLX_HOME
 
 **哪些数据会离开电脑？** 提示词、历史、工具定义、工具结果和附件会发往 Perplexity。长文本可能作为附件上传。客户端仍负责审批和执行本地工具。请保留必要的权限确认，避免发送密钥、登录资料或未经授权的项目内容。
 
+**云端工具默认不拦截。** 从 0.12.0 起，主代理、子代理和 `/compact` 遇到云端命令或内置工具时会继续。云端可能联网、调用已连接的服务、执行命令或修改远程文件，这些操作不经过 Claude 的本机工具审批，结果也可能影响回答。需要旧版过滤策略时设置 `guardCloudTools: true`。
+
 **哪些数据会留在电脑？**
 
 - Magpie 保存邮箱、可获取的套餐名称和额外账号的配置路径。CLI 自行管理凭据。浏览器登录目录默认位于 `%LOCALAPPDATA%\magpie-perplexity-cli-plus-profiles`，请限制访问权限。
@@ -211,6 +221,7 @@ $env:MPC_PLUGIN = $PWD.Path
 - `streamToolText`：默认 `true`。有可选工具时，允许提前显示连续两次 CLI 输出中一致的正文开头。设为 `false` 可等整轮校验后再显示。
 - `optimizeToolRounds`：默认 `true`。有 `Read`、`Glob` 或 `Grep` 且允许自动选工具时，提示模型合并独立查询、只补查缺失信息。仍遵守客户端的串行限制。设为 `false` 恢复原有提示。
 - `compactToolResults`：默认 `true`。在发给 CLI 的提示中简写重复结果、连续行号、重复行和路径前缀。需要逐行核对原始输出时可设为 `false`。不改变客户端历史、工具权限、`contextChars` 检查或 `usage` 估算。
+- `guardCloudTools`：默认 `false`。设为 `true` 后，插件收到云端命令或未列入允许范围的工具事件时尝试停止并丢弃结果。不会修改 Claude 的本机权限设置。
 - `loopTools`：默认 `["Read","Glob","Grep"]`，工具名区分大小写。`loopLimit` 默认 `4`，可设为 `3`–`100`；`0` 同时关闭提醒和暂停。
 - `contextChars`：默认不设插件字符上限，设为 `0` 也不限制。Magpie 仍按 100 万 token 估算上下文，供客户端规划；模型窗口、附件读取和网关限制仍然生效。如需主动限制，设为正整数字符数，此时按每 2 个字符约 1 token 向 Magpie 报告。
 - `mediaCacheMB`：默认 `32` MiB，范围 `0`–`256`。`0` 关闭内存附件缓存。
@@ -235,7 +246,9 @@ Windows 默认依次查找 `%LOCALAPPDATA%\perplexity\cli\current`、`%USERPROFI
 
 - `tool_loop`：被监测的工具连续多轮调用参数和结果都相同。补充一条新指令说明下一步即可。
 - `context_length_exceeded`：检查手动设置的 `contextChars`，以及是否有过长的工具名或分页说明无法放入 CLI 正文。
-- `context_not_read`：纠错后仍无法确认上下文已读取。错误会区分缺少 `READ:` 行、格式错误、校验码不匹配或搜索后读取次数不足。仅在校验行可解析时报告缺失码数。客户端可能另行重试，先检查是否已有后续回答。
+- `context_not_read`：无法确认上下文已读取，回答及工具调用已丢弃。错误会区分缺少 `READ:` 行、格式错误、校验码不匹配或搜索后读取次数不足。仅在校验行可解析时报告缺失码数。读取次数可能包含重复或部分读取。
+- `compact_summary_missing`：没有收到完整的原生压缩结果，且现有对话或输出限制不足以产生本地摘录。请保留原会话。
+- `request_retry_blocked` / `compact_retry_blocked`：同一请求刚刚失败，15 秒内的重复提交已在本地拦下。请先查看第一次失败的原因。仍可在原会话输入新指令；如果原快照已失效，下一次发送可能需要重新上传历史。
 - `resume_unconfirmed`：原云端线程尚未确认已完成，本次未发送模型对话。请稍后在原对话继续。
 
 ### 出现 `busy` 或 `rate_limited`？
@@ -271,11 +284,13 @@ Claude Code / Claude Desktop
 - `service_tier: "priority"` 或 `speed: "fast"` 对应 Fast；`service_tier: "ultrafast"` 对应 Ultrafast。目标 ID 取自账号目录。`reasoning_effort` 或 `reasoning.effort` 独立选择推理强度，不支持的强度回到模型默认值。
 - 加速请求最多复用 5 分钟内在线查询的目录。账号没有该档位、请求参数冲突或排队期间目标发生变化时，插件在发送提示词前拒绝请求。自动纠错沿用原档位。
 - 会话匹配考虑账号、模型、速度、目标 ID、推理强度、历史和可用的 Magpie 标识，包括会话、调用方、工作目录和子代理。匹配后只发送新增内容和改动；无法确认时新开会话。标识组合以摘要保存，对话正文仍保留在快照中。
+- 从 A 切到 B 时，B 只用客户端本次提供的历史和附件。切回 A 时，即使缺失部分超过上下文一半，也可核验后接续 A 自己的线程。要求同一路由、最新且唯一的未使用快照、完整匹配的历史前缀、未变的系统指令、足够的回答或调用标识，以及逐批完整的工具结果。发送前核对账号和云端隐身线程、完成状态、模型与推理强度。状态不明时保留快照并暂停本次发送。已过期或已淘汰的快照仍需重新上传历史。
 - 每个会话存储最多保留 64 份快照。无标识会话默认一小时，有标识且未使用的快照默认最长 24 小时，明确记录中止的会话可核验恢复两小时。[官方隐身线程](https://github.com/perplexityai/perplexity/blob/main/docs/security/privacy-and-enterprise.md#incognito-sessions)一天后删除。插件从已知的首次完成时间起算上限，后续对话不会不断延长它。过期内容可能留在磁盘上直到下次写入。Windows 继承目录访问权限，Unix 使用文件权限 `600`。
 - Desktop 更换 ID 时，要求 Magpie 的原生标识与会话钩子一致、本地索引明确记录新旧 ID 直接关联、账号与项目匹配。只匹配上一 ID 的最新可用回答，逐条比对规范化历史。工具调用和结果必须逐批一一对应，且至少有一个插件生成的调用 ID。子代理、转发请求、回退到更早历史、并发占用及无法确认关联的请求不共享该线程。索引格式由 Desktop 管理，版本变化可能导致这项优化失效。
 - 工具改变工作目录时，支持同一会话在 Desktop 项目根目录与已登记子目录之间切换，也可从一个已登记子目录进入另一个。核实项目、前后目录、环境变更、完整历史和本批全部工具结果。返回曾用目录时，该目录的旧记录必须已使用、未被占用且是当前历史的严格前缀。通过云端核验后发送新增结果和目录变更。仅有路径前缀或提示词中的路径不足以续接。
 - 撤回后同时更换 ID 和目录时，必须已有直接关联记录，且原线程没有比撤回时间更新的回答。待登记的撤回不能证明新 ID 归属。最后一批 `Edit` 调用回传时可补齐默认的 `replace_all: false`，前后两份工具定义都必须明确声明这一可选默认值。工具参数、替换内容和文件路径的其他变化仍会阻止跨目录续接。
-- 对能识别出原生压缩指令的本机 Claude 主会话，插件保留客户端的压缩格式、工具定义和返回协议。遇到云端违规工具、读取校验失败、无效工具调用或空回答时，本次压缩不自动纠错重发；同一账号、会话和路由下完全相同的请求在失败后 15 秒内返回 `compact_retry_blocked`。插件只在内存中短暂保留请求摘要，不限制并发。无法识别的压缩请求仍按普通请求处理。
+- 本机 Claude 主会话的原生压缩指令可以独立出现，也可以和之前的用户消息、首尾环境提醒合并。只有完整模板启用专用纯文本处理。自定义指令过长或有效历史不足以提供正文摘录时，长输入仍需分页校验。识别后不自动纠错重发；同一账号、会话和路由下完全相同的请求在校验等失败后 15 秒内返回 `compact_retry_blocked`。无法识别的请求按普通对话处理。
+- 有会话标识的主代理和子代理在续接、携带附件或历史超过 36,000 字符时，云端工具被拦截或附件校验失败后，插件不会另开线程重传历史。工具或 JSON 格式纠错最多在原线程进行一次。上述拦截和校验失败、格式纠错失败、空回答或回答中途被改写时，同一请求在 15 秒内返回 `request_retry_blocked`。长输入、附件或压缩请求已启动对话 CLI 后发生网络中断、超时或未完整结束时，也会拦下相同的快速重试，保留首次错误状态。账号、路由或请求体不同不受影响。每个登录配置在内存中最多保留 64 条失败记录，不保存请求正文，不合并运行中的请求，不缓存成功回答。
 
 </details>
 
@@ -285,20 +300,22 @@ Claude Code / Claude Desktop
 - 客户端工具定义写入提示词。模型通过 `<tool_call>` 文本块提出请求，插件将其转换成标准 `tool_calls`。工具是否执行由客户端决定。模型对协议的遵循程度会影响可靠性。
 - 有可选查询工具且允许并行时，优先提示模型在单个块的 JSON 数组中一次提出独立请求，保留单对象和多个块的解析。按可用参数建议合并附近的 `Read` 范围或用 `Grep` 返回必要上下文。拿到完整结果后提示模型利用已有信息，避免反复扫描。依赖前一步结果的操作仍应分轮；实际轮数由模型与任务决定。
 - `compactToolResults` 只处理调用和结果可一一对应的完整批次。长文本中，`Read` 的连续行号按最多 32 行一组标明范围；`Glob`、`Grep`、`Bash`、`PowerShell` 的相邻相同行或共同路径前缀可用次数或前缀说明表示。保留行序、缩进和不同的内容。媒体、结构化 JSON 文档、带错误标记的结果和无法确认的格式原样发送。
-- 对上述工具，收到实际新结果后才比较全文。同名工具的大段输出完全一致时，可标注同批次或上一个批次中的来源编号。跨批次引用只用本次插件运行期间、同一线程上轮成功内联发送且自身未引用其他结果的内容。历史发生变化、恢复中止或插件重载后不跨批引用。不会凭参数重复就跳过本地执行。模型可能误读简写或忘记旧内容，必要时关闭该选项。
+- 首次上传或补发较长历史时，较早批次的同名工具输出完全一致，或 `Read` 连续行的编号、内容和空白逐行相同时，可以引用同一次发送中已给出的来源。引用不串联，编号每次重新生成。索引最多包含 4096 份结果和 65536 行；超出部分保留内容。空间允许时优先保留最新请求和末批调用与结果在正文中。
+- 最新结果只引用同批次或同一线程上轮成功内联发送的原始来源。历史变化、中止恢复或插件重载后不引用此前发送的内容。不会凭参数重复就跳过本地执行。模型可能误读简写或忘记旧内容，必要时关闭该选项。
 - 同一回复中，工具名和规范化参数相同的调用只交付一次。对象键顺序不影响去重，数组顺序和字符串内容保留。并行工具结果按 ID 匹配并保留原调用顺序。插件校验常见类型、必填项、长度、数值范围、`enum`、`const` 和简单对象的 `additionalProperties`，复杂规则和工具权限仍由客户端校验。
 - 默认监测的工具连续两轮参数及结果均相同时，下一轮会提示模型换方法。达到 `loopLimit` 后，插件在调用 CLI 前返回 HTTP 400 `tool_loop`。新用户指令、参数或结果变化、结果不齐都会打断计数。请谨慎监测需要正常重复的轮询和写入工具。
-- 普通文本随 CLI 输出转发。工具定义未变的续接只重复简短的调用规则。工具可选时，稳定的正文开头可先显示，遇到标签或反引号就等待校验。工具参数始终整批校验后交付。强制工具、附件读取校验和结构化 JSON 仍会缓冲。流开始后的错误通过流内事件报告。特定格式错误最多自动纠正一次；已发送可见正文后停止自动纠错。云端改写已显示的文字时返回 `answer_changed`，不会保存不一致的快照。
+- 普通文本随 CLI 输出转发。工具定义未变的续接只重复简短的调用规则。工具可选时，稳定的正文开头可先显示，遇到标签或反引号就等待校验。工具参数始终整批校验后交付。强制工具、附件读取校验和结构化 JSON 仍会缓冲。特定格式错误最多自动纠正一次；已发送可见正文后停止自动纠错。云端改写已显示的文字时返回 `answer_changed`，不会保存不一致的快照。
+- 心跳或进度提示发出后，已返回的 HTTP 200 无法更改。后续失败通过流内错误事件返回数值 `error.status`、类型、错误码和原因，方便 Magpie 记录最终状态。例如受保护请求的附件校验失败记录为 400，运行超时为 504。失败不会产生成功结束标记。
 - 支持 `stop`、`response_format`（`json_object` 和 `json_schema`）、`parallel_tool_calls` 和 `stream_options.include_usage`。`max_tokens` / `max_completion_tokens` 作为生成指导。CLI 无法控制 `temperature`、`top_p`、`logprobs`、`seed`、各类 penalty 和 `n > 1`，这些参数会被忽略。`usage` 中的 token 数是估算值。
 - 启用工具时，正文中的完整工具调用示例可能触发调用或报错。反引号中的单个标签按文字处理；指定 JSON 输出时，完整 JSON 中的标签按数据处理。
-- 云端自带工具无法彻底关闭。插件检查 CLI 事件，允许只读附件处理、引用、上下文压缩和媒体生成相关操作。检测到设备调用、命令执行等异常事件时会尝试停止并丢弃结果。收到事件时，云端动作可能已经发生。
+- 插件仍提示模型通过客户端操作本地项目，云端工作区无法反映本机状态。默认允许 `device_list` 和 `list_devices` 查询设备列表。启用 `guardCloudTools` 后只允许只读附件处理、引用、上下文压缩和媒体生成等指定操作。两种设置下都会核对云端目标，在收到设备切换、本机执行或交互授权事件时停止，并限制本地生成文件的保存位置。收到事件时相关动作可能已经发生。
 
 </details>
 
 <details>
 <summary>长文本、附件与上游实测数据</summary>
 
-- 输入超过约 36,000 字符时，插件会将部分内容转成一个文本附件，拆分长行并标明读取页码。文件包含至少 12 个随机校验码，每页末尾都有校验码。模型需在 `READ:` 行返回它们。校验失败时最多纠错一次。完整重读会用新校验码，从原始历史重新生成压缩后的工具结果，避免引用原线程里的数据。通过检查也无法保证模型记住每个细节。
+- 普通输入超过约 36,000 字符时，插件会将部分内容转成一个文本附件，拆分长行并标明读取范围。文件包含至少 12 个随机校验码，每页末尾都有校验码。空间允许时，分页说明会标明各页的校验序号，提醒模型补读遗漏范围并在首行 `READ:` 返回全部校验码。无会话标识时，校验失败仍可自动重读一次，使用新校验码并从原始历史重新生成压缩后的工具结果。通过检查也无法保证模型记住每个细节。
 - 用户消息支持图片、PDF、音频和视频，来源可为 `data:`、`http(s):` 或 `file:` URL。每次最多 24 个媒体文件，每个最大 20 MiB，数量超限时优先保留最新内容。读取失败或超限会在正文中标明。续接时已上传的相同内容可复用。
 - 远程内容由本机下载，每次检查地址和重定向，拒绝直接指向本机或局域网的地址。代理自行解析域名时，插件无法识别代理把公网域名解析到内网的情况。`file:` 仅接受经过内容检查的普通媒体文件。
 - 内存附件缓存按可用的会话范围复用本地和内嵌附件，最多 64 项，下次访问时淘汰闲置 5 分钟的内容。每次检查本地文件信息和读取权限；若文件可能在元数据不变时被改写，可设 `mediaCacheMB: 0`。远程 URL 不跨轮缓存。
@@ -317,6 +334,8 @@ Claude Code / Claude Desktop
 - `firstVisibleMs`、`toolReadyMs`、`totalMs` 从插件收到对话请求算起，分别记录首次可见正文、工具参数校验完成并交付、请求结束的时间，包含纠错。空进度事件不计入可见正文，耗时不含客户端渲染和工具执行。
 - `historyHits`、`mediaHits`、`mediaRetries`、`repeats`、`toolCount` 记录历史复用、附件命中、下载重试、连续相同轮数和工具数。`delivery` 记录最终结果或 `retry`，本地拒绝记为 `attempt: 0`。
 - `lookupBatches` 和 `lookupCalls` 统计最近连续含查询的完整批次数和查询次数。`toolResultChars`、`toolResultSavedChars` 和 `toolResultRefs` 记录本次处理的字符串结果原长、正文减少的字符数和整份结果引用次数。字符计数按 JavaScript 字符串长度计算，不含标题、调用规则或附件分页开销，不能据此推算积分。
+- `historyRefs` 和 `historySavedChars` 记录本次发送内部的历史引用数和节省字符数，已计入 `toolResultSavedChars` 的节省量无需再相加。`compact` 为 `direct` 或 `joined` 时表示识别到原生压缩。`resumeCheck: "catchup"` 表示补发大段历史前成功核验了原线程。
+- `compactSource` 为 `model`、`local_format` 或 `local_cancelled` 时，分别表示交付了模型摘要、回答格式不完整时的本地摘录、确认取消设备切换所在会话后的本地摘录。`outcome` 记录 CLI 状态，`delivery` 记录最终交付状态。
 - `resumeCheck` 为 `age`、`desktop` 或 `desktop_dir` 时，分别表示通过了长间隔、Desktop 换 ID 或项目内进入子目录的核验；`resumeCheckMs` 记录耗时。`contextPages`、`reads`、`readFailures`、`searched`、`readChecks` 记录计划页数、读取成功与失败次数、是否搜索及校验码总数。`readCheck` 为 `ok`、`missing_line`、`invalid_line`、`missing_codes` 或 `search_without_reads`。`missingReadChecks` 记录可核实的缺失数量，`retryRead` 标明上次失败原因。
 
 </details>
@@ -361,11 +380,19 @@ magpie provider models perplexity-cli
 perplexity computer models --efforts --json
 ```
 
+### Use `/compact` in the existing conversation
+
+Claude Code and the Code tab in Desktop write the native compaction boundary and handle subsequent tool calls and permissions. The plugin never edits Claude's transcripts. For a complete native text-only template, it keeps the task alongside an inline record of requests, progress and tool activity. Longer source material and tool definitions travel as an optional reference, with earlier turns already in the thread on resume. This path needs no `READ:` line. Ordinary long chats retain their read checks.
+
+`compactSource` in diagnostics identifies the delivered result. `model` means a complete `<summary>`; quoted historical tool calls stay text. If a finished answer lacks that format, `local_format` identifies a labeled extract of the current client input. In default mode a device switch stops the run. Only verified cancellation on the matching account, private thread, model and effort permits `local_cancelled`. The extract excludes the rejected answer and remote step output. If no usable summary or extract is available, the plugin returns `compact_summary_missing`.
+
+**Extracts omit details.** They can shorten messages and list a tool, target and result status without its full output. Check files and pending work before acting. The original request can upload files and consume credits. Producing the extract sends no extra inference request. Connection failures, user cancellation, approval requests and unconfirmed stops still fail.
+
 ### Continue after stopping
 
 Stay in the same Claude conversation and send the next instruction with the same account, model, speed and effort. A previous tool operation may already have changed files. Check current state before repeating it.
 
-With `recoverInterrupted: true` (default), the plugin matches the latest checkpoint against the identified conversation, verifies the account and queries the exact cloud thread. A confirmed cancellation on a matching private thread permits incremental continuation from the last completed exchange. This check also covers v0.8 checkpoints. A missing or expired checkpoint may require uploading client history to a new cloud thread in the same Claude conversation. If a stop is unconfirmed, check the session before sending again.
+With `recoverInterrupted: true` (default), the plugin matches the latest checkpoint against the identified conversation, verifies the account and queries the exact cloud thread. A confirmed cancellation on a matching private thread permits incremental continuation from the last completed exchange. This check also covers resumed turns interrupted by a blocked cloud command and v0.8 checkpoints. An accepted stop request alone cannot authorize a resume. A missing or expired checkpoint may require uploading client history to a new cloud thread in the same Claude conversation. If a stop is unconfirmed, check the session before sending again.
 
 `progressMs` defaults to `15000`. Streaming requests can show status in a separate thinking block, including planned pages, completed read operations and why a second read is needed. Reads can overlap or cover part of a page. Unchanged stages and counts repeat about once a minute. Clients may hide these notices or count them in the live token display. JSON responses and assistant text stay clean.
 
@@ -394,15 +421,18 @@ Read the current options with `magpie plugin options <plugin-path>`. Supply the 
 - `bin`: Windows checks the configured executable or installation root, `%LOCALAPPDATA%\perplexity\cli\current`, `%USERPROFILE%\.local\bin`, the process PATH and the saved user PATH. For example, `"D:/Apps/perplexity"` selects `D:\Apps\perplexity\cli\current\perplexity.exe`. Other platforms default to `~/.local/bin/perplexity`.
 - `pplxHome` selects the default login; `profilesDir` sets the root for new browser profiles. `showSpeedModels` defaults to `false`.
 - `routeByUsage` defaults to `true`. Magpie can use the included usage percentage for routing. At 100%, it may consider that plan exhausted even with paid credits left. Set this option to `false` for display only. The credit balance is informational.
+- **Cloud tool filtering defaults to off** (`guardCloudTools: false`) as of 0.12.0. Leads, subagents and native compaction continue through cloud command and tool events. The service can run commands, access the network or connected services and change remote files outside Claude's local approval flow. Results can affect the answer. Set `guardCloudTools: true` to restore the previous filtering policy.
 - `stopOnCredits` defaults to `false`. When enabled, sends are serialized per account. Completed answers return immediately. By default, the plugin waits five seconds before checking session usage. Queued turns and corrections wait. A charge (`credits_spent`) or unknown result (`credits_unverified`) pauses that account until you check usage and reload. **This cannot prevent the first charge or guarantee free usage.**
 - `maxConcurrent` defaults to unlimited (omitted or `0`). Set a positive integer to cap simultaneous turns across accounts. The plugin declares no per-account limit to Magpie. Magpie settings and Perplexity rate limits still apply. Parallel turns start separate CLI processes and may consume quota faster.
 - `maxQueued` (default `64`, `0` rejects when busy) and `queueMs` (default `120000` milliseconds) only apply when an explicit cap or `stopOnCredits` causes a wait. Waiting sessions and subagents take turns. Cooldowns and credit protection are per email within the plugin instance.
 - `sessionHours` (integer `1`–`24`, default `24`) controls the idle window for an unused, identified checkpoint. After one hour or a Desktop ID or directory change, the plugin verifies the account and exact completed private thread, model and effort before resuming. Expired threads need a fresh upload. An inconclusive status check (`resume_unconfirmed`) or network failure stops the turn before sending the prompt.
+- When switching A → B, B receives only history and attachments supplied by the client. Returning to A can resume A's own verified private thread even when the missing turns exceed half the context. This requires the unique latest unused checkpoint on the same route, matching history and system instructions, sufficient reply or call evidence and complete tool batches. `resumeCheck: "catchup"` records a successful verification.
 - `resumeDesktop` defaults to `true` on Windows. When a new local Claude lead ID has a matching history, the plugin may read the Desktop session index under `%LOCALAPPDATA%\Claude-3p\claude-code-sessions`. It requires a direct ID link in one project, matching route and account, the latest unused reply and identical normalized message history. Every tool call must have exactly one result in its batch, with at least one plugin-generated ID in the history. It does not scan transcripts or send the index to the model. Set to `false` to disable this separate lookup. Subagents, remote requests, earlier branches and unsupported index formats cannot use this handoff.
 - This lookup also covers moves between the original Desktop project root and registered subfolders or between two registered subfolders. A matching environment update, complete history and all pending tool results are required. A simultaneous ID change needs a committed direct link in that project with no later answer in the previous thread. A pending rewind cannot establish ownership. Claude may add `replace_all: false` to a final `Edit` call if both schemas declare that optional default. All other arguments must match. A return to a previously used directory under the same ID requires consumed, unclaimed, strictly earlier prefixes of this history. `resumeDesktop: false` disables these lookups.
-- Recognized native compaction in a local Claude lead retains the client's prompt, tool definitions and response protocol. After blocked cloud actions, failed read checks, invalid calls or empty answers, the plugin skips automatic correction and rejects identical submissions on the same route for 15 seconds (`compact_retry_blocked`). Only a fingerprint is held in memory. Independent and in-flight requests are unaffected. Unrecognized prompts follow normal chat handling.
+- A local Claude lead can send native compaction separately or appended to prior text (`compact: "direct"` or `"joined"`), including surrounding environment reminders. Abbreviated prompts, oversized custom instructions and long histories with insufficient material for an inline record can still require verified paging. Identified compaction skips automatic correction. After a validation failure identical submissions on the same route are rejected for 15 seconds (`compact_retry_blocked`). Independent and in-flight requests are unaffected. Unrecognized prompts follow normal chat handling.
+- For identified leads and subagents, a resumed turn, a turn with attachments or a history over 36,000 characters gets no automatic full replay after blocked actions or failed read checks. Tool and JSON formatting may be corrected once on the same thread. After these failures, rejected formats, empty replies or changed output, identical submissions are refused locally for 15 seconds (`request_retry_blocked`). Long, attached and compaction requests with a possible upload also get this protection after timeouts, transport failures or incomplete turns, retaining the original status. Each profile keeps up to 64 recent failure fingerprints in memory. Different routes or inputs, concurrent submissions and successful replies remain independent.
 - `optimizeToolRounds` defaults to `true`. With optional lookup tools, the model is encouraged to group independent requests, use focused ranges and check only missing information. Serial and forced tool choices still apply. The model decides how many rounds to use.
-- `compactToolResults` defaults to `true`. The CLI prompt can group consecutive `Read` line numbers and repeated rows or path prefixes in `Glob`, `Grep`, `Bash` and `PowerShell` results. Identical output from the same tool may reference a result in the current batch or the previous successful inline batch on the same thread. References never chain or survive a reload. The client always controls execution. Set this option to `false` for verbatim output. History matching, input limits and usage estimates use the original messages.
+- `compactToolResults` defaults to `true`. The CLI prompt can group consecutive `Read` line numbers and repeated rows or path prefixes in `Glob`, `Grep`, `Bash` and `PowerShell` results. A replay can reference identical historical results from the same tool and exact overlapping numbered `Read` ranges within this upload (`historyRefs`, `historySavedChars`). The optional index covers up to 4096 results and 65536 rows. Larger histories still go through. The latest batch can reference itself or the previous successful inline batch on the same thread. References never chain or survive a reload. Set this option to `false` for verbatim output. History matching, input limits and usage estimates use the original messages.
 - `loopTools` defaults to `["Read","Glob","Grep"]`. After two identical completed rounds the model is prompted to change approach. `loopLimit` defaults to `4` and accepts `3`–`100` or `0` to disable detection. A `tool_loop` response means the request stopped locally. Send a new instruction to continue.
 - Omit `contextChars` or set it to `0` for no plugin character cap. The default planning estimate remains 1,000,000 tokens. A positive integer sets a local character ceiling and an estimate of one token per two characters. Model, attachment and gateway limits still apply. `mediaCacheMB` defaults to `32` MiB (`0`–`256`). Use `0` to disable attachment reuse.
 - `sessionStore` and `modelCache` accept file paths or `false` to disable their respective disk caches. `runLog` is off by default. An absolute path enables JSON Lines diagnostics including `model`, `serviceTier`, `accountCheckMs`, `queueMs`, `firstVisibleMs`, `toolReadyMs`, `totalMs` and cache counters.
@@ -424,9 +454,10 @@ From 0.11.1, an installer can coordinate a single host handoff. It must create a
 - Magpie translates client protocols to Chat Completions. Each turn starts `perplexity computer exec` in a temporary folder. New sessions use `--device cloud --no-project --incognito --on-interaction fail`. Matching conversations use `--resume` with incremental changes. Switching account, model, speed or effort can open a new thread and resend history.
 - The [official headless interface](https://github.com/perplexityai/perplexity/blob/main/docs/automation/headless-exec.md) runs one prompt and exits. `--json` streams output events. There is no documented persistent multi-prompt input channel. The plugin uses cloud thread continuity and checks the account before each send. It does not automate the interactive terminal or enable a device connection.
 - The model requests client tools through `<tool_call>` text blocks. The plugin validates, deduplicates and converts them to `tool_calls`. The client controls execution and permissions. Complex schemas still need client validation. Full call examples in prose may trigger a call or an error. Tags in a complete structured JSON reply remain data.
-- Plain text streams as it arrives. With optional tools, `streamToolText` defaults to `true` and can release prose confirmed by a second update before the first markup. Tool arguments, mandatory calls, verified attachments and JSON wait for validation. An unchanged tool catalog needs only a short reminder on resume. A malformed result may trigger one correction before visible output. The plugin checks cloud tool events and tries to stop disallowed commands or device use. A cloud action may already have happened when its event arrives.
+- Plain text streams as it arrives. With optional tools, `streamToolText` defaults to `true` and can release prose confirmed by a second update before the first markup. Tool arguments, mandatory calls, verified attachments, native compaction and JSON wait for validation. An unchanged tool catalog needs only a short reminder on resume. A malformed result may trigger one correction before visible output. The default policy allows `device_list` and `list_devices` queries. Both modes check the cloud target and local asset destination and stop on device switching, local execution or interaction requests. An action may already have happened when its event arrives.
+- Heartbeats and progress can commit HTTP 200 before the answer. A later error event carries a numeric `error.status`, type, code and reason so Magpie can record the failure, for example 400 for a protected read rejection or 504 for a runtime timeout. Failed streams omit the success terminator.
 - `stop`, `response_format`, `parallel_tool_calls` and `stream_options.include_usage` are supported. Token caps are guidance and `usage` is estimated. Sampling parameters, penalties, `logprobs`, `seed` and `n > 1` are ignored.
-- Long input above roughly 36,000 characters may be uploaded as a paged text attachment with random read checks. One correction can rebuild compact results from the original history with fresh codes and no references to the previous thread. Repeated failure returns `context_not_read` with the verification reason. A successful check cannot guarantee full recall. Exceeding a configured character limit or the available space for inline instructions returns `context_length_exceeded`. See the [upstream macOS measurements](https://github.com/ly6656/magpie-perplexity-cli/tree/98e46fee9de6b59afebb46378835469a1c27508c) for historical examples.
+- Long input above roughly 36,000 characters may be uploaded as a paged text attachment with random read checks. Where space permits, page ranges include the expected check indices. The model is asked to reread gaps and return all codes on the first line. Unidentified requests may still get one full correction with fresh codes. A failed check returns `context_not_read` with the reason. A successful check cannot guarantee full recall. Exceeding a configured character limit or the available space for inline instructions returns `context_length_exceeded`. See the [upstream macOS measurements](https://github.com/ly6656/magpie-perplexity-cli/tree/98e46fee9de6b59afebb46378835469a1c27508c) for historical examples.
 - Images, PDFs, audio and video support `data:`, `http(s):` and `file:` URLs, up to 24 media files per request and 20 MiB per file. Local and inline attachments may be reused within a session for up to five idle minutes, with 64 cache entries. Remote URLs are rechecked on every request, including redirects. A proxy resolving a public name to a private address can defeat local address checks. Generated media arrive in Markdown, limited to 8 MiB per file and 12 MiB per turn.
 - Transient failures can trigger one retry on read-only queries or downloads. Chats are never replayed automatically on network failure. Rate limits pause the account for `retry_after` or 60 seconds by default. A disconnect before the session ID arrives or a network failure can leave the cloud turn running. Check the session before retrying, especially after `stop_unconfirmed`.
 

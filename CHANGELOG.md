@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.12.1
+
+- 修复原生 `/compact` 与之前的用户消息合并、末尾附有环境提醒时漏识别的问题。默认允许 `device_list` 和 `list_devices` 查询，仍会停止设备切换、本机执行和交互授权。
+- 完整的 Claude 压缩模板优先使用正文中的对话记录，长历史和工具定义留作参考，避免逐页校验码与原生格式冲突。普通对话的附件校验不变。压缩结果中的历史工具示例只作为文本返回。
+- 云端回答缺少完整摘要或设备切换所在的隐身线程经核实已取消时，可从当前请求生成带标注的本地摘录。摘录会省略细节并折叠连续重复行。Claude 继续管理压缩边界、后续工具和审批。
+- Recognize joined native `/compact` prompts with trailing reminders. Allow device listing by default while stopping on device switches, local execution and interactions.
+- Give the summarizer an inline record and optional long reference material. Keep ordinary attachment checks and treat historical tool examples as text during native compaction.
+- Support labeled client-only extracts after a malformed completed reply or a verified cancellation following a device switch. Extracts shorten long passages and fold repeated lines. Claude retains control of the boundary, subsequent tools and approvals.
+
+## 0.12.0
+
+- 默认关闭插件对云端命令和内置工具的拦截。主代理、子代理和压缩请求遇到 `true`、目录查询或其他云端步骤时会继续。云端可能联网、执行命令或修改远程文件。可用 `guardCloudTools: true` 恢复旧策略。本机设备隔离、客户端审批和附件校验不变。
+- 识别合并在上一条用户消息之后的 Claude 原生压缩指令，分开显示历史和当前任务。长附件末尾重申压缩任务，保留客户端格式、工具协议和一次发送策略。流内错误消息补充 HTTP 状态。
+- 切换账号时，对本次请求中完全相同的历史工具结果及重叠的 `Read` 行减少重复传输。切回原账号时，核实原线程、完整历史前缀和工具批次后，可以增量补发超过一半的历史。账号间不共用线程或快照。
+- Cloud tool filtering is now opt-in (`guardCloudTools: true`). Remote commands, file changes and network access can occur. Local device isolation, client approvals and attachment verification remain in place.
+- Recognize Claude compaction appended to earlier user text. Keep its native format and tools, distinguish the task from the history, and include HTTP status in streamed error messages.
+- Reuse identical historical results and overlapping numbered `Read` ranges within a single upload. A verified return to a previous account can send only the missing turns even after a large gap. Accounts keep separate threads and checkpoints.
+
+## 0.11.4
+
+- 修复心跳或进度提示后发生错误时 Magpie 仍记录 `200 · 失败` 的问题。流内错误包含数值状态、类型、错误码和原因。
+- 有标识的长请求、附件请求和续接请求遇到云端工具拦截或附件校验失败后，停止另开线程重传历史。主代理和子代理分别拦截 15 秒内完全相同的失败重试，保留并发、原生压缩和工具协议。
+- 续接时因拦截云端命令而中止，保留匹配快照供后续核验。确认原隐身线程已取消且账号、模型和推理强度一致后才能恢复。分页提示增加各页校验序号及补读说明。
+- Include a numeric status in stream errors so Magpie records failures after progress or heartbeats.
+- Prevent automatic full uploads after blocked cloud actions or failed reads on identified long, attached and resumed requests. Suppress identical failed retries for 15 seconds per route without limiting concurrency or changing native compaction and client tools.
+- Keep interrupted checkpoints after a blocked command on resume. Verify cancellation, account, private thread, model and effort before reuse. Add page check indices and instructions to reread gaps.
+
 ## 0.11.3
 
 - 修复 Desktop 已登记的 ID 变更、项目内目录变化和工具回传同时发生时的续接。支持与正文合并的环境提醒，核对 `Edit` 的可选默认值及整批工具结果。

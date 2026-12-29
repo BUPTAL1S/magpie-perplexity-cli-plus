@@ -1,6 +1,6 @@
 {
   "name": "magpie-perplexity-cli-plus",
-  "version": "0.11.3",
+  "version": "0.12.1",
   "description": "Unofficial Magpie provider for the Perplexity CLI, with native Windows support and client-side tools",
   "type": "module",
   "main": "./index.mjs",
@@ -9,6 +9,7 @@
     "index.mjs",
     "chat.mjs",
     "cli.mjs",
+    "compact.mjs",
     "desktop.mjs",
     "guard.mjs",
     "media.mjs",

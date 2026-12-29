@@ -379,6 +379,25 @@ function sameDesktopMessage(s, now, i) {
   });
 }
 
+// Check every batch, including any results returned while another route was
+// answering. Parallel results may arrive in any order within their own batch.
+function completeBatches(messages, ownBatch) {
+  const seen = new Set(), pending = new Set();
+  for (const [i, m] of messages.entries()) {
+    if (m.role === "tool") {
+      if (!pending.delete(m.id)) return false;
+    } else if (pending.size || (m.role !== "user" && m.role !== "assistant")) return false;
+    if (m.calls === "[]") continue;
+    if (m.role !== "assistant") return false;
+    for (const [id, name] of callsOf(m)) {
+      if (typeof id !== "string" || !id || !name || seen.has(id) || (i === ownBatch && !OURS.test(id))) return false;
+      seen.add(id);
+      pending.add(id);
+    }
+  }
+  return pending.size === 0;
+}
+
 // Cross-ID continuation requires a finished answer. A folder change within
 // one ID instead requires every outstanding result from the last tool batch.
 function desktopMatch(s, key, now, cut, results) {
@@ -388,23 +407,8 @@ function desktopMatch(s, key, now, cut, results) {
     || (results ? last.calls === "[]" : last.calls !== "[]" || !last.text)
     || !now.msgs.slice(cut).every((m) => m.role === "user" || (results && m.role === "tool"))
     || (s.system !== now.system && !alike(s.system, now.system))) return false;
-  const seen = new Set(), pending = new Set();
-  let proven = false;
-  for (const [i, m] of now.msgs.entries()) {
-    if (i < cut && !sameDesktopMessage(s, now, i)) return false;
-    if (m.role === "tool") {
-      if (!pending.delete(m.id)) return false;
-    } else if (pending.size) return false;
-    if (m.calls === "[]") continue;
-    if (m.role !== "assistant") return false;
-    for (const [id] of callsOf(m)) {
-      if (typeof id !== "string" || !id || seen.has(id) || (i === cut - 1 && !OURS.test(id))) return false;
-      seen.add(id);
-      pending.add(id);
-      proven ||= OURS.test(id);
-    }
-  }
-  return proven && pending.size === 0;
+  return s.msgs.every((_, i) => sameDesktopMessage(s, now, i))
+    && provenById(s.msgs) && completeBatches(now.msgs, cut - 1);
 }
 
 export function createSessions({ storeFile, sessionHours = 24 } = {}) {
@@ -476,7 +480,7 @@ export function createSessions({ storeFile, sessionHours = 24 } = {}) {
       return held.find((s) => recent(s) && desktopMatch(s, key, now, cut, results))?.at;
     },
     // \u2192 { session, fresh, changes, changed } | { miss, diff }. A session is handed out once: a regenerated reply starts afresh.
-    take(key, body, scope = "", now = snapshot(body), allowRecovery = false, parent) {
+    take(key, body, scope = "", now = snapshot(body), allowRecovery = false, parent, allowCatchup = false) {
       sync();
       const talk = body.messages.filter((m) => !isSystem(m));
       const cut = talk.findLastIndex((m) => m.role === "assistant") + 1;
@@ -503,7 +507,8 @@ export function createSessions({ storeFile, sessionHours = 24 } = {}) {
       // identified conversation can be considered, and only after matching
       // the history below. The caller must verify cancellation with the CLI.
       const latest = scoped.at(-1);
-      const candidate = !reopened && allowRecovery && scope && latest.key === key && latest.used === true
+      const candidate = !reopened && allowRecovery && scope && latest.identified !== false
+        && latest.key === key && latest.used === true && !claimed.has(latest)
         && latest.interrupted !== false ? latest : null;
       // A session may also end earlier: another model answered in between, or that session is gone, and those messages are new to it.
       // Those of other models can't be used, but may show that a match belongs to another chat.
@@ -540,10 +545,19 @@ export function createSessions({ storeFile, sessionHours = 24 } = {}) {
       const distinct = proven || (!changed.length && (s.msgs.some((m) => m.calls !== "[]") || said >= (doubtful ? 200 : 20)));
       const rival = fits.some((f) => f.s !== s && f.end === end && (!proven || (cost && f.cost <= cost)));
       if ((cost && !distinct) || rival) return { miss: "ambiguous" };
-      // with most of the conversation new to it, an old session saves nothing
+      // On A → B → A the missing turns can dwarf A's prefix, yet re-sending
+      // that prefix can mean many files. Use only A's own unique, unspent tip
+      // and require a cloud check before extending this otherwise rejected match.
       const size = (msgs) => msgs.reduce((n, m) => n + m.text.length + m.calls.length, 0);
       const half = () => (now.system.length + size(now.msgs)) / 2;
-      if (end < cut && size(now.msgs.slice(end)) > half()) return { miss: "too_far_behind" };
+      const catchup = end < cut && size(now.msgs.slice(end)) > half();
+      if (catchup && (!allowCatchup || !scope || s.identified !== true || s !== latest || s !== was
+        || s.used || s.interrupted || s.cut || s.system !== now.system || (!proven && said < 200)
+        || s.msgs.at(-1).role !== "assistant" || now.msgs[end].role === "assistant"
+        || fits.some((f) => f.s !== s && f.end === end)
+        || changed.some(({ i }) => !sameDesktopMessage(s, now, i)) || !completeBatches(now.msgs, end - 1))) {
+        return { miss: "too_far_behind" };
+      }
       const changes = describe(was, body.tool_choice === "none" ? { ...now, tools: was.tools } : now, changed, now.msgs.slice(end, cut).filter((m) => m.role === "assistant").length);
       if (changes === null || (changes.length > 8_000 && changes.length > half())) return { miss: "too_much_changed" };
       // Reuse immutable parts of a matching snapshot in memory, too.
@@ -565,8 +579,8 @@ export function createSessions({ storeFile, sessionHours = 24 } = {}) {
       persist(s); // a handed-out session stays taken even across a reload
       // counts only, for the log
       const how = { ...(end < cut ? { behind: cut - end } : {}), ...(was === s ? {} : { withdrawn: was.withdrawn.length }) };
-      const checkResume = !recovering && (reopened || Date.now() - s.at > HOUR);
-      return { session: s, recovering, reopened, checkResume, fresh: talk.slice(end), changes, changed: changed.length ? changed.slice(0, 8) : undefined, how: Object.keys(how).length ? how : undefined };
+      const checkResume = !recovering && (reopened || catchup || Date.now() - s.at > HOUR);
+      return { session: s, recovering, reopened, checkResume, catchup, fresh: talk.slice(end), changes, changed: changed.length ? changed.slice(0, 8) : undefined, how: Object.keys(how).length ? how : undefined };
     },
     // The turn it was handed out for was never sent, so the session is as it was.
     release(s) { claimed.delete(s); },

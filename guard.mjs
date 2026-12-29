@@ -1,5 +1,5 @@
-// Judges each NDJSON event. Whitelist: nothing runs on a device, no shell anywhere, and in the
-// cloud only the read-only ingesters, citations and the media pipeline pass — everything else stops the turn.
+// Always enforce cloud targeting and the local asset destination. Filtering
+// the cloud's own tools is optional and independent of client permissions.
 import { safeWindowsName, sameFolder, windows } from "./platform.mjs";
 const HARMLESS_ITEMS = new Set(["user_message", "user_response", "note", "update", "answer_markdown", "notice", "artifact"]);
 const MEDIA_SKILL = /^((media|image|video|audio)([-_](gen|generation|generator|creation|tools?))?|file-citations)$/i;
@@ -18,7 +18,7 @@ export const stepName = (event) => {
 };
 
 // → null | { kind: "device" | "cloud", why }
-export function judge(event, { names = [], resumed = false, assetsDir } = {}) {
+export function judge(event, { resumed = false, assetsDir, guardCloudTools = false } = {}) {
   if (event.type === "session.started") {
     if (event.target_name || event.working_directory || !(event.target === "cloud" || (resumed && event.resumed && event.target == null))) {
       return { kind: "device", why: `会话目标是 ${event.target ?? "未知"}，不是云端` };
@@ -37,17 +37,26 @@ export function judge(event, { names = [], resumed = false, assetsDir } = {}) {
     }
     return null;
   }
-  // Whatever the event is called: one that carries an item or names a tool is judged like any other.
+  // Tool metadata may appear at either level, including on progress events.
+  for (const name of [event.tool_name, event.item?.tool_name]) {
+    // The service reports both spellings for listing the account's devices.
+    // Check both fields: a simultaneous device_switch must still stop the run.
+    if (!guardCloudTools && typeof name === "string" && /^(?:device_list|list_devices)$/i.test(name)) continue;
+    if (name && /device|machine|switch|remote_?box|computer_use|local_/i.test(name)) {
+      return { kind: "device", switchRequested: /^(?:device_switch|switch_device)$/i.test(name),
+        why: `云端会话调用了设备相关工具 ${name}` };
+    }
+  }
+  if (!guardCloudTools) return null;
   const item = event.item ?? (event.tool_name ? { kind: "step", tool_name: event.tool_name, title: event.title } : null);
   if (!item) return null;
   const details = detailsOf(event), commands = details.filter((d) => kindOf(d) === "command").map((d) => String(d.text ?? ""));
   if (HARMLESS_ITEMS.has(item.kind) && !commands.length) return null;
   if (item.kind !== "step" && !commands.length) return { kind: "cloud", why: `云端产生了 ${item.kind}` };
   const tool = String(item.tool_name ?? "").toLowerCase();
-  if (/device|machine|switch|remote_?box|computer_use|local_/i.test(tool)) return { kind: "device", why: `云端会话调用了设备相关工具 ${tool}` };
-  // Shell and code execution are out entirely: attachments are read natively now.
+  // The opt-in policy rejects every shell command, including no-ops.
   if (/^(bash|shell|exec|terminal|python|run|code|cmd|powershell|zsh|sh)$/.test(tool) || commands.length) {
-    return { kind: "cloud", why: `云端试图执行命令${commands.length ? `（${commands[0].slice(0, 60)}）` : ""}` };
+    return { kind: "cloud", why: `guardCloudTools 已拦截云端命令（${stepName(event)}）` };
   }
   // A step without a tool name is the model thinking out loud; there is nothing executing to stop.
   if (!tool && details.every((d) => kindOf(d) === "note")) return null;

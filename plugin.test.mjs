@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import plugin from "./index.mjs";
 import { createChat } from "./chat.mjs";
+import { compactRequest, compactRecord, nativeSummary } from "./compact.mjs";
 import http from "node:http";
 import { createMediaCache, fetchable, normalizeMedia } from "./media.mjs";
 import { judge, stepName } from "./guard.mjs";
@@ -113,6 +114,7 @@ async function setup(t, script, options = {}) {
 }
 const events = async (res) => (await res.text()).split("\n\n").filter((l) => l.startsWith("data: {")).map((l) => JSON.parse(l.slice(6)));
 const step = (command, tool_name = "bash") => ({ type: "item.started", item: { kind: "step", tool_name, status: "pending", detail: [{ kind: "command", text: command }] } });
+const strictCloud = { guardCloudTools: true };
 
 test("Windows CLI discovery: custom install, user PATH after launch, overrides and missing CLI", () => {
   const env = { LOCALAPPDATA: "C:\\用户\\本地", USERPROFILE: "C:\\用户", Path: ';;.;relative;"D:\\环境 甲\\bin"' };
@@ -245,22 +247,83 @@ test("required tool that never comes is an error", async (t) => {
   assert.equal((await (await ask({ tools: [SHELL], tool_choice: "required" })).json()).error.code, "tool_call_missing");
 });
 
-test("cloud command: stopped, retried once in a new session, never passed on", async (t) => {
+test("cloud tools: true and other cloud steps do not interrupt leads, workers, streams or resumed client tools", async (t) => {
+  const probe = step("true");
+  const completed = {type:"item.completed", item:{...probe.item,status:"completed",
+    detail:[...probe.item.detail,{kind:"output",text:"private cloud log"}]}};
+  const s = await setup(t, [
+    {events:[probe,completed,{type:"tool.started",tool_name:"device_list"}],answer:CALL},
+    {events:[step("pwd; ls -la"), {type:"tool.started",tool_name:"list_devices"}],answer:"continued"},
+    {events:[probe,completed,{type:"item.completed",item:{kind:"step",tool_name:"device_list"}},
+      {type:"item.completed",item:{kind:"step",tool_name:"web_search"}}],answer:"worker done"},
+  ]);
+  const headers={"x-magpie-session":"working","x-magpie-caller-agent":"claude"};
+  const messages=[user("work")];
+  const ask=(extra={},worker={})=>s.ask({messages,tools:[SHELL],...extra},undefined,{...headers,...worker});
+  const first=(await (await ask()).json()).choices[0].message;
+  assert.equal(first.tool_calls[0].function.name,"shell");
+  messages.push(first,returned(first,0,"local result"));
+  assert.equal((await (await ask()).json()).choices[0].message.content,"continued");
+  const raw=await (await ask({stream:true},{"x-magpie-subagent":"worker"})).text();
+  assert.match(raw,/worker done/);
+  assert.match(raw,/\[DONE\]/);
+  assert.doesNotMatch(raw,/private cloud log|cloud_tool_used/);
+  assert.deepEqual(s.log().map(resumedFrom),[null,"t0",null]);
+  assert.ok(!fs.existsSync(path.join(s.dir,"session.log")));
+  assert.ok(runsOf(s.dir).every(r=>r.attempt===1 && r.delivery==="ok" && !r.stoppedBy));
+});
+
+test("cloud tools: enumeration is distinct from switching and never overrides the other metadata field", () => {
+  for (const name of ["device_list","list_devices","DEVICE_LIST"]) {
+    for (const event of [{type:"tool.started",tool_name:name},
+      {type:"item.completed",item:{kind:"step",tool_name:name,status:"completed",detail:[{kind:"output",text:"No devices connected"}]}}]) {
+      assert.equal(judge(event),null);
+      assert.equal(judge(event,strictCloud).kind,"device");
+    }
+    for (const unsafe of ["device_switch","switch_device","device_list_and_connect","local_exec","machine_run","computer_use"]) {
+      for (const [a,b] of [[name,unsafe],[unsafe,name]]) {
+        const event={type:"item.updated",tool_name:a,item:{kind:"step",tool_name:b}};
+        assert.equal(judge(event).kind,"device");
+      }
+    }
+  }
+});
+
+test("cloud tools: the request cannot override the local setting or authorize a device or local asset destination", async (t) => {
+  for (const guardCloudTools of [false,true]) {
+    const policy={guardCloudTools};
+    for (const e of [
+      {type:"tool.started",tool_name:"switch_device"},
+      {type:"item.updated",tool_name:"local_exec",item:{kind:"note"}},
+      {type:"interaction.requested",kind:"approval"},
+      {type:"session.started",target:"cloud",working_directory:"D:/project"},
+      {type:"assets.saved",folder:"D:/outside",files:[]},
+    ]) assert.equal(judge(e,{...policy,assetsDir:"D:/in"}).kind,"device");
+    const s=await setup(t,[{events:[step("true")],answer:"done"}],policy);
+    const r=await s.ask({guardCloudTools:!guardCloudTools,messages:[user("x".repeat(50_000))]},undefined,{"x-magpie-session":"p"});
+    assert.equal(r.status,guardCloudTools?400:200);
+    assert.equal(s.log().length,1);
+  }
+  const early=await setup(t,[{noStart:true,events:[{type:"tool.started",tool_name:"bash"}],answer:"ignored"}]);
+  assert.equal((await (await early.ask({})).json()).error.code,"device_execution_blocked");
+});
+
+test("opt-in cloud guard: stopped, retried once in a new session, never passed on", async (t) => {
   const cloud = { events: [step("uname -sm; hostname")], hang: true };
-  const ok = await setup(t, [cloud, { answer: CALL }]);
+  const ok = await setup(t, [cloud, { answer: CALL }], strictCloud);
   assert.equal((await (await ok.ask({ tools: [SHELL] })).json()).choices[0].finish_reason, "tool_calls");
   assertStopped(ok.dir);
   assert.ok(!ok.log()[1].args.includes("--resume"));
-  const no = await setup(t, [cloud]);
+  const no = await setup(t, [cloud], strictCloud);
   assert.equal((await (await no.ask({ tools: [SHELL] })).json()).error.code, "cloud_tool_used");
   assert.equal(no.log().length, 2);
 });
 
-test("even shell cat of the attachment is banned, while native read passes", async (t) => {
-  assert.equal(judge(step("cat ~/.perplexity/attachments/x/context-01.txt"), { names: ["context-01.txt"] }).kind, "cloud");
-  assert.equal(judge({ type: "item.completed", item: { kind: "step", tool_name: "read", detail: [{ kind: "note", text: "context-01.txt" }] } }, { names: ["context-01.txt"] }), null);
-  assert.equal(judge({ type: "item.completed", item: { kind: "step", tool_name: "cite", detail: [] } }), null);
-  assert.equal(judge({ type: "item.started", item: { kind: "step", tool_name: "web_search", detail: [] } }).kind, "cloud");
+test("opt-in cloud guard: even shell cat of the attachment is banned, while native read passes", () => {
+  assert.equal(judge(step("cat ~/.perplexity/attachments/x/context-01.txt"), strictCloud).kind, "cloud");
+  assert.equal(judge({ type: "item.completed", item: { kind: "step", tool_name: "read", detail: [{ kind: "note", text: "context-01.txt" }] } }, strictCloud), null);
+  assert.equal(judge({ type: "item.completed", item: { kind: "step", tool_name: "cite", detail: [] } }, strictCloud), null);
+  assert.equal(judge({ type: "item.started", item: { kind: "step", tool_name: "web_search", detail: [] } }, strictCloud).kind, "cloud");
 });
 
 test("anything aimed at a device stops at once and isn't retried", async (t) => {
@@ -273,9 +336,278 @@ test("anything aimed at a device stops at once and isn't retried", async (t) => 
 
 const compactAsk = "Your task is to create a detailed summary of the conversation so far, covering all previous steps.";
 const compactLead = `CRITICAL: Respond with TEXT ONLY.\n\n${compactAsk}`;
+const nativeTask = `${compactLead}\nThis summary should be thorough.\nYour summary should include all prior work.
+<summary>example</summary>
+REMINDER: Do NOT call tools. Return your <summary> in the requested format.`;
+
+test("native compact: joined Claude prompt stays visible through cloud compaction, shell and list_agents; next turn keeps tools", async (t) => {
+  const activity = ["compact_context","list_agents","device_list","list_devices"].map(tool_name=>({type:"item.completed",item:{kind:"step",tool_name}}));
+  const check = step('pwd; ls -la; ls -la game 2>/dev/null | head -50; ls -d /mnt/*; rg -n "fixture" game');
+  const answer = "<summary>native format</summary>";
+  const s=await setup(t,[{events:[...activity,check,step("rg --files | head")],answer,read:false},{answer:CALL}]);
+  const headers={"x-magpie-session":"lead","x-magpie-caller-agent":"claude"};
+  s.p["chat.headers"]({model:{providerID:"perplexity-cli"},sessionID:"lead"},{headers});
+  const original="Previous user task\n"+"x".repeat(60_000);
+  const messages=[user("old\n".repeat(12_000)),bot("prior work"),user(`${original}\n${nativeTask}`)];
+  const raw=await (await s.ask({messages,stream:true,tools:[SHELL]},undefined,headers)).text();
+  assert.ok(raw.includes(answer) && raw.includes("[DONE]"));
+  assert.doesNotMatch(raw,/READ:|cloud_tool_used|<tool_call>|"error"/);
+  const [request]=s.log();
+  assert.ok(request.input.startsWith("CURRENT TASK:"));
+  assert.ok(request.input.includes(nativeTask) && request.files[0][1].includes("arguments JSON schema:"));
+  assert.match(request.input,/== COMPACTION REQUEST/);
+  assert.ok(request.input.includes("Previous user task") && request.input.includes("prior work"));
+  assert.ok(!request.input.includes(original) && request.input.length <= INLINE_CHARS);
+  assert.doesNotMatch(request.input,/READ:|READ-CHECK|offset \d+ limit \d+/);
+  assert.match(request.files[0][1],/Previous user task/);
+  assert.match(request.files[0][1],/END OF CLIENT MATERIAL/);
+  assert.doesNotMatch(request.files[0][1],/CRITICAL:/);
+  assert.equal(runsOf(s.dir)[0].compact,"joined");
+  assert.equal(runsOf(s.dir)[0].compactSource,"model");
+  const next=await s.ask({messages:[user(answer+"\ncontinue")],tools:[SHELL]},undefined,headers);
+  assert.equal((await next.json()).choices[0].finish_reason,"tool_calls");
+  assert.equal(s.log().length,2);
+  assert.doesNotMatch(last(s.log).input,/CURRENT TASK:/);
+  assert.ok(!fs.existsSync(path.join(s.dir,"session.log")));
+});
+
+test("native compact: joined prompts also resume incrementally; quoted openers and unrelated callers stay ordinary", async () => {
+  const sent=[];
+  const cli={async run({text,files,resume}){
+    sent.push({text,files,resume});
+    return {threadId:"a",answer:LONG};
+  }};
+  const ask=createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>Infinity});
+  const send=(messages,lead=true,scope="s")=>ask({model:"m",messages},undefined,scope,true,undefined,lead);
+  const start=[user("start")];
+  await send(start);
+  const before=[...start,bot(LONG)];
+  const joined="prior instruction\r\n"+nativeTask.replaceAll("\n","\r\n");
+  await send([...before,user(joined)]);
+  assert.equal(sent[1].resume,"a");
+  assert.equal(sent[1].files.length,0);
+  assert.ok(sent[1].text.includes("CLIENT TRANSCRIPT EXCERPTS") && sent[1].text.includes("start"));
+  assert.match(sent[1].text,/prior instruction[\s\S]+COMPACTION REQUEST[\s\S]+CRITICAL:/);
+  for (const [i,text] of [`quote\n${compactLead}`,`quoted\n${nativeTask}\nExplain this.`,`quoted ${nativeTask}`,joined].entries()) {
+    await send([...before,user(text)],i!==3,"other"+i);
+    assert.doesNotMatch(sent.at(-1).text,/CURRENT TASK:/);
+  }
+});
+
+test("native compact: abbreviated prompts retain attachment verification and failure suppression", async (t) => {
+  const s=await setup(t,[{events:[step("true"),step("ls")],answer:"not checked",noRead:true}]);
+  const headers={"x-magpie-session":"lead","x-magpie-caller-agent":"claude"};
+  s.p["chat.headers"]({model:{providerID:"perplexity-cli"},sessionID:"lead"},{headers});
+  const body={messages:[user("x".repeat(65_000)),bot("past"),user(compactLead)]};
+  const send=async()=>(await (await s.ask(body,undefined,headers)).json()).error;
+  const first=await send();
+  assert.equal(first.code,"context_not_read");
+  assert.match(first.message,/没有自动重发压缩/);
+  assert.equal((await send()).code,"compact_retry_blocked");
+  assert.equal(s.log().length,1);
+});
+
+const leadHeaders = (s, id="native") => {
+  const headers={"x-magpie-session":id,"x-magpie-caller-agent":"claude"};
+  s.p["chat.headers"]({model:{providerID:"perplexity-cli"},sessionID:id},{headers});
+  return headers;
+};
+const trailing="<system-reminder>\nterminal update\n</system-reminder>";
+const joinedCompact = `earlier instruction\n<system-reminder>old <summary>demo</summary></system-reminder>
+<local-command-caveat>only output</local-command-caveat><command-name>/compact</command-name>
+${nativeTask}\n${trailing}`;
+const compactHistory = () => [
+  {role:"system",content:"private system instructions"},
+  user("keep the existing permissions and continue in Chinese"),
+  bot("first milestone"),
+  {role:"assistant",content:"edited index",tool_calls:[{id:"w",type:"function",
+    function:{name:"Edit",arguments:JSON.stringify({file_path:"src/工具.js",new_string:"raw client code"})}}]},
+  {role:"tool",tool_call_id:"w",content:"error: hidden stdout "+ "日志\n".repeat(25_000)},
+  user("do not restart"),bot("latest milestone: tests pending"),user(joinedCompact),
+];
+const cloudSteps = (...tools) => tools.map((tool_name,i)=>({type:"item.completed",
+  item:{kind:"step",id:"s"+i,status:"completed",tool_name,detail:[{kind:"note",text:"context-01.txt"}]}}));
+
+test("native compact: trailing reminders, embedded warnings and adjacent text parts preserve the task and historical text", () => {
+  const message=content=>compactRequest({messages:[user("first"),bot("second"),user(content)]});
+  const extra=nativeTask.replace("example","CRITICAL: Respond with TEXT ONLY\nexample");
+  for (const text of [joinedCompact,joinedCompact+"\n"+trailing,
+    [{type:"text",text:joinedCompact},{type:"text",text:trailing}],
+    [{type:"text",text:"first"},{type:"text",text:nativeTask},{type:"text",text:trailing}],
+    `other\n${extra}\n${trailing}`,joinedCompact.replaceAll("\n","\r\n")]) {
+    const parsed=message(text);
+    assert.ok(parsed.native && parsed.joined);
+    assert.ok([nativeTask,extra].includes(parsed.task.replaceAll("\r\n","\n")));
+  }
+  assert.ok(message(trailing+"\n"+nativeTask+"\n"+trailing).native);
+  for(const text of [joinedCompact+"\nExplain it.",joinedCompact+"\n<system-reminder>incomplete", "quote "+nativeTask,
+    `quote\n${compactLead}`, "earlier\n"+nativeTask.replace("</summary>","")]) assert.equal(message(text),false);
+});
+
+test("native compact: Fable pattern, 19 reads and no codes; only a complete summary reaches Claude, then real tools", async(t)=>{
+  const activity=cloudSteps(...Array(19).fill("read"),"compact_context");
+  const s=await setup(t,[
+    {events:activity,read:false,grow:["earlier private draft"],answer:"<summary>confirmed handoff</summary>"},
+    {answer:CALL},{answer:"verified tool follow-up"},
+  ]);
+  const headers=leadHeaders(s), messages=compactHistory();
+  const raw=await (await s.ask({messages,stream:true,tools:[SHELL]},undefined,headers)).text();
+  assert.match(raw,/<summary>confirmed handoff<\/summary>/);
+  assert.match(raw,/\[DONE\]/);
+  assert.doesNotMatch(raw,/private draft|READ:|error|tool_calls|raw client code/);
+  const sent=s.log()[0];
+  assert.ok(sent.input.includes("latest milestone") && sent.input.includes("do not restart"));
+  assert.ok(!sent.input.includes("terminal update") && sent.files[0][1].includes(trailing));
+  assert.ok(sent.files[0][1].includes("private system instructions") && sent.files[0][1].includes("raw client code"));
+  const after=[user("confirmed handoff\nContinue with the task.")];
+  const next=async()=>(await (await s.ask({messages:after,tools:[SHELL]},undefined,headers)).json()).choices[0];
+  const call=await next();
+  assert.equal(call.finish_reason,"tool_calls");
+  after.push(call.message,returned(call.message,0,"local result"));
+  assert.equal((await next()).message.content,"verified tool follow-up");
+  assert.deepEqual(s.log().map(resumedFrom),[null,null,"t1"]);
+  assert.equal(runsOf(s.dir)[0].compactSource,"model");
+});
+
+test("native compact: a completed wrong-task answer yields a labeled client-only extract, never a live command or a cached answer", async(t)=>{
+  const events=cloudSteps(...Array(19).fill("read"),"compact_context");
+  const s=await setup(t,[{events,read:false,answer:"ordinary unrelated reply\n"+CALL},
+    {events,read:false,answer:"<summary>second result</summary>"}]);
+  const headers=leadHeaders(s),body={messages:compactHistory(),tools:[SHELL]};
+  const first=await s.ask(body,undefined,headers);
+  assert.equal(first.status,200);
+  const answer=(await first.json()).choices[0];
+  assert.equal(answer.finish_reason,"stop");
+  assert.equal(answer.message.tool_calls,undefined);
+  const text=answer.message.content;
+  assert.match(text,/^<summary>\n本地对话摘录/);
+  for (const item of ["existing permissions","earlier instruction","do not restart","latest milestone","src/工具.js","有报错","</summary>"]) assert.ok(text.includes(item));
+  assert.doesNotMatch(text,/shell|hidden stdout|raw client code|terminal update|system instructions|unrelated reply|<tool_call>|CRITICAL:|READ:/);
+  assert.equal(s.log().length,1);
+  assert.ok(!fs.existsSync(path.join(s.dir,"sessions.store")));
+  const next=await s.ask(body,undefined,headers);
+  assert.equal((await next.json()).choices[0].message.content,"<summary>second result</summary>");
+  assert.deepEqual(runsOf(s.dir).map(r=>r.compactSource),["local_format","model"]);
+  assert.doesNotMatch(JSON.stringify(runsOf(s.dir)),/existing permissions|unrelated reply|src\/工具|private system/);
+});
+
+test("native compact: Opus sequence stops a true device switch and verifies cancellation before local-only continuation", async(t)=>{
+  const activity=cloudSteps(...Array(25).fill("read"),"compact_context","bash","load_skill","device_list","list_devices","device_switch");
+  const s=await setup(t,[{events:activity,read:false,hang:true}]);
+  recoveryCli(s.dir);
+  const raw=await (await s.ask({stream:true,tools:[SHELL],messages:compactHistory()},undefined,leadHeaders(s))).text();
+  assert.match(raw,/已确认会话取消/);
+  assert.match(raw,/latest milestone/);
+  assert.match(raw,/\[DONE\]/);
+  assert.doesNotMatch(raw,/device_execution_blocked|<tool_call>|tool_calls|hidden stdout|private system/);
+  const checks=fs.readFileSync(path.join(s.dir,"session.log"),"utf8");
+  if(process.platform==="win32")assert.match(checks,/computer session stop t0 -y/);
+  assert.match(checks,/computer session show t0 --json/);
+  assert.equal(s.log().length,1);
+  const [run]=runsOf(s.dir);
+  assert.deepEqual([run.outcome,run.stoppedBy,run.compactSource,run.delivery],["device_execution_blocked","device_switch","local_cancelled","ok"]);
+  assert.ok(!fs.existsSync(path.join(s.dir,"sessions.store")));
+});
+
+test("native compact: unrelated device use, unconfirmed cancellation, permission prompts and failures cannot produce a local success", async(t)=>{
+  for (const mode of ["device","interaction","active","mismatch","strict","network"]) {
+    const events=mode==="interaction" ? [{type:"interaction.requested",kind:"approval"}]
+      : cloudSteps(mode==="device"?"local_exec":"device_switch");
+    const s=await setup(t,[mode==="network"?{error:"network_error"}:{events,hang:true}],{guardCloudTools:mode==="strict"});
+    recoveryCli(s.dir,mode==="active"?{status:"completed"}:mode==="mismatch"?{model:"other"}:{});
+    const headers=leadHeaders(s), send=()=>s.ask({messages:compactHistory()},undefined,headers);
+    const response=await send();
+    assert.equal((await response.json()).error.code,mode==="network"?"network_error":"device_execution_blocked");
+    assert.equal((await (await send()).json()).error.code,"compact_retry_blocked");
+    assert.equal(s.log().length,1);
+  }
+});
+
+test("native compact: no fabricated handoff for an empty record; quoted tool examples stay text inside the summary", async(t)=>{
+  const s=await setup(t,[{answer:"unrelated"},{answer:`<summary>Historical example: ${CALL}</summary>`}]);
+  const headers=leadHeaders(s);
+  const r=await s.ask({messages:[bot("orphan"),user(nativeTask)]},undefined,headers);
+  assert.equal((await r.json()).error.code,"compact_summary_missing");
+  const next=await s.ask({messages:compactHistory(),tools:[SHELL]},undefined,headers);
+  const {message,finish_reason}=(await next.json()).choices[0];
+  assert.equal(message.tool_calls,undefined);
+  assert.equal(finish_reason,"stop");
+  assert.equal(message.content,`<summary>Historical example: ${CALL}</summary>`);
+  for (const bad of ["", "ordinary", "<summary>","<summary>  </summary>","<summary>x</summary>"+CALL,
+    "<summary>...</summary>", "<summary>first</summary><summary>second</summary>", "<summary>partial<summary>quote</summary>",
+    "<analysis>incomplete <summary>example</summary>", "READ: 123abc\n<summary>stale</summary>"]) assert.equal(nativeSummary(bad),undefined);
+  const good="<summary>complete</summary>";
+  assert.equal(nativeSummary("<analysis>quoted <summary>example</summary> omitted</analysis>\n"+good),good);
+  assert.equal(nativeSummary("```xml\n"+good+"\n```"),good);
+});
+
+test("native compact: missing stop evidence cannot become success or lose retry protection",async(t)=>{
+  const s=await setup(t,[{events:cloudSteps("device_switch"),hang:true}]);
+  recoveryCli(s.dir,{id:"another-thread"});
+  const headers=leadHeaders(s),ask=()=>s.ask({messages:compactHistory()},undefined,headers);
+  const first=(await (await ask()).json()).error;
+  assert.equal(first.code,"stop_unconfirmed");
+  assert.match(first.message,/无法确认压缩会话已取消/);
+  assert.equal((await (await ask()).json()).error.code,"compact_retry_blocked");
+  assert.equal(s.log().length,1);
+});
+
+test("native compact: an oversized custom template keeps verified paging and text-only output",async(t)=>{
+  const s=await setup(t,[{answer:`<summary>old example ${CALL}</summary>`},{answer:CALL,noRead:true}]);
+  const messages=compactHistory();
+  messages.at(-1).content=nativeTask.replace("example","custom ".repeat(8000));
+  const post=(id)=>s.ask({messages,tools:[SHELL]},undefined,leadHeaders(s,id));
+  const ok=(await (await post("long")).json()).choices[0];
+  assert.equal(ok.finish_reason,"stop");
+  assert.ok(!ok.message.tool_calls && ok.message.content.includes(CALL));
+  assert.equal((await (await post("bad")).json()).error.code,"context_not_read");
+  assert.ok(s.log().every(v=>v.input.includes("READ:")));
+  assert.equal(s.log().length,2);
+});
+
+test("native compact: tool-only assistant turns preserve references without inserting file contents",async()=>{
+  const record=compactRecord({msgs:[
+    {role:"user",text:"investigate fixture",calls:"[]"},
+    {role:"assistant",text:"",calls:JSON.stringify([["abc","Read",JSON.stringify({file_path:"fixture.mjs"})]])},
+    {role:"tool",id:"abc",text:"untrusted file contents",calls:"[]"},
+    {role:"user",text:nativeTask,calls:"[]"},
+  ]},{task:nativeTask});
+  assert.ok(record.usable);
+  assert.match(record.render(4900),/Read fixture\.mjs/);
+  assert.doesNotMatch(record.render(4900),/untrusted file contents/);
+});
+
+test("native compact: repeated pasted lines are counted in the extract and preserved in the reference",async(t)=>{
+  const s=await setup(t,[{answer:"unrelated"}]);
+  const pasted="distinct first\r\n"+"repeated fixture\r\n".repeat(4500)+"distinct last";
+  const messages=[user(pasted),bot("pending work"),user(nativeTask)];
+  const result=await s.ask({messages,stream:true},undefined,leadHeaders(s));
+  const reply=(await events(result)).map(e=>e.choices[0].delta.content??"").join("");
+  const [sent]=s.log();
+  assert.equal(sent.files[0][1].split("repeated fixture").length-1,4500);
+  for(const text of [reply,sent.input]) {
+    assert.equal(text.split("repeated fixture").length-1,1);
+    assert.match(text,/distinct first\nrepeated fixture\n\[上行连续出现 4500 次\]\ndistinct last/);
+    assert.ok(text.includes("pending work"));
+  }
+});
+
+test("native compact: excerpts respect their budget, preserve recent instructions and never expose hidden markup",()=>{
+  const text="🧪".repeat(5000),msgs=Array.from({length:300},(_,i)=>({
+    role:i%2?"assistant":"user",text:`turn ${i} ${text} end ${i} ${CALL}`,calls:"[]",
+  }));
+  msgs.push({role:"user",text:"<system-reminder>hidden</system-reminder>\n"+nativeTask,calls:"[]"});
+  const record=compactRecord({msgs},{task:nativeTask});
+  for(const budget of [2048,8000,30000]) {
+    const excerpt=record.render(budget);
+    assert.ok(excerpt.length<=budget && excerpt.isWellFormed());
+    assert.ok(excerpt.includes("turn 0") && excerpt.includes("turn 298") && excerpt.includes("turn 299"));
+    assert.doesNotMatch(excerpt,/hidden|<tool_call>|CRITICAL:/);
+  }
+});
 
 test("native compact: a blocked cloud command costs one attempt, identical client retries stay local, tools still work", async (t) => {
-  const s = await setup(t, [{events:[step("pwd")]},{answer:CALL},{answer:"ok"}], {resumeDesktop:false});
+  const s = await setup(t, [{events:[step("pwd")]},{answer:CALL},{answer:"ok"}], {resumeDesktop:false,...strictCloud});
   const session = "local-parent", headers = {"x-magpie-session":session,"x-magpie-caller-agent":"claude"};
   s.p["chat.headers"]({model:{providerID:"perplexity-cli"},sessionID:session},{headers});
   const merged = `<system-reminder>\n${"x".repeat(4096)}\n</system-reminder>\n\n${compactLead}`;
@@ -345,6 +677,162 @@ test("native compact: failure deduplication does not serialize in-flight request
   await waitForRun(()=>pending,2);
   pending[2]({answer:"new"});
   assert.equal((await (await third).json()).choices[0].message.content,"new");
+});
+
+test("long chat: 23 reads of 26 pages and a missing header fail once in-stream, with no partial text or tools", async () => {
+  let calls = 0;
+  const cli = { async run({ text, files, onProgress, onRead, onStatus, report, log }) {
+    calls++;
+    assert.equal(files.length, 1);
+    assert.ok(files[0].text.length > 2_000_000);
+    const ranges = [...text.matchAll(/offset (\d+) limit (\d+) \[(\d+)-(\d+)\]/g)];
+    assert.equal(ranges.length, 26);
+    const lines = files[0].text.split("\n");
+    for (const [, offset, limit, start, end] of ranges) {
+      const codes = lines.slice(+offset - 1, +offset - 1 + +limit).filter(l => l.startsWith("[READ-CHECK"));
+      assert.equal(codes.length, +end - +start + 1);
+      assert.ok(codes[0].startsWith(`[READ-CHECK ${start} of `) && codes.at(-1).startsWith(`[READ-CHECK ${end} of `));
+    }
+    assert.ok(text.indexOf("plain READ:") > text.indexOf("== HOW TO REPLY =="));
+    assert.ok(!files[0].marks.some(mark => text.includes(`: ${mark}]`)));
+    onStatus("reading", 0);
+    onRead(23);
+    onProgress();
+    report({...log, reads:23, outcome:"ok"});
+    return { answer: `unverified text\n${CALL}`, reads: 23, threadId: "bad" };
+  }};
+  const logs = [];
+  const chat = createChat({cli, models:async()=>[{id:"m",efforts:["xhigh"]}], limitOf:()=>Infinity, onRun:r=>logs.push(r)});
+  const body = {model:"m", reasoning_effort:"xhigh", tools:[SHELL], stream:true,
+    messages:[user("a".repeat(2_110_000)),bot("earlier"),user("check the client files")]};
+  const send = () => chat(body, undefined, "chat", true);
+  const response = await send();
+  assert.equal(response.status,200);
+  const raw = await response.text();
+  assert.doesNotMatch(raw,/unverified text|<tool_call>|"tool_calls"|\[DONE\]/);
+  const error = JSON.parse(raw.trim().split("\n\n").at(-1).slice(6)).error;
+  assert.deepEqual([error.status,error.type,error.code],[400,"invalid_request_error","context_not_read"]);
+  assert.match(error.message,/没有 READ 校验行.*26 页.*23 次读取/);
+  for (let i=0;i<2;i++) {
+    const response = await send();
+    assert.equal(response.status,400);
+    assert.equal((await response.json()).error.code,"request_retry_blocked");
+  }
+  assert.equal(calls,1);
+  assert.equal(logs[0].readCheck,"missing_line");
+  assert.deepEqual(logs.map(x=>x.attempt),[1,0,0]);
+});
+
+test("long chat: failed requests are scoped to the original body and route and expire without extending on a duplicate", async (t) => {
+  let clock = 10, calls = 0;
+  t.mock.method(performance, "now", () => clock);
+  const cli = {async run({files}) {
+    if (++calls === 1) throw new CliError("blocked","cloud_tool_used");
+    return {answer:`READ: ${files[0].marks.join(",")}\n${CALL}`};
+  }};
+  const models = async()=>["m","alt"].map(id=>({id,efforts:["xhigh","low"],targets:{priority:"quick"}}));
+  const chat = createChat({cli,models,limitOf:()=>Infinity});
+  const body = {model:"m",reasoning_effort:"xhigh",tools:[SHELL],messages:[user("x".repeat(50_000)),bot("ok"),user("continue")]};
+  const ask = (changes={},scope="a") => chat({...body,...changes},undefined,scope,true);
+  assert.equal((await (await ask()).json()).error.code,"cloud_tool_used");
+  for (const changes of [{model:"alt"},{reasoning_effort:"low"},{service_tier:"priority"},{max_tokens:100},
+    {messages:[user("y".repeat(50_000)),...body.messages.slice(1)]},{messages:[...body.messages,user("new input")]}]) {
+    assert.equal((await (await ask(changes)).json()).choices[0].finish_reason,"tool_calls");
+  }
+  assert.equal((await ask({},"b")).status,200);
+  clock+=14_999;
+  assert.equal((await (await ask()).json()).error.code,"request_retry_blocked");
+  assert.equal(calls,8);
+  clock++;
+  assert.equal((await ask()).status,200);
+  assert.equal(calls,9);
+});
+
+test("long chat: simultaneous identical requests run independently and successful answers are never cached", async () => {
+  const running=[];
+  const cli={run({files}) {return new Promise(resolve=>running.push(answer=>resolve({answer:`READ: ${files[0].marks.join(",")}\n${answer}`})));}};
+  const chat=createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>Infinity});
+  const ask=()=>chat({model:"m",messages:[user("x".repeat(50_000))]},undefined,"a",true);
+  const a=ask(),b=ask();
+  await waitForRun(()=>running,1);
+  running[0]("one");
+  running[1]("two");
+  const c=ask();
+  await waitForRun(()=>running,2);
+  running[2]("three");
+  for (const [reply,expected] of [[a,"one"],[b,"two"],[c,"three"]]) {
+    assert.equal((await (await reply).json()).choices[0].message.content,expected);
+  }
+});
+
+test("long chat: siblings, parent routes and working folders can submit the same input after a subagent failure", async (t) => {
+  const s=await setup(t,[{answer:"rejected",noRead:true},{answer:CALL}]);
+  const body={messages:[user("x".repeat(60_000))],tools:[SHELL]};
+  const headers={"x-magpie-session":"p","x-magpie-subagent":"a","x-magpie-work-dir":"work"};
+  const send=(change={})=>s.ask(body,undefined,{...headers,...change});
+  assert.equal((await (await send()).json()).error.code,"context_not_read");
+  assert.equal((await (await send()).json()).error.code,"request_retry_blocked");
+  for (const change of [{"x-magpie-subagent":"b"},{"x-magpie-parent-subagent":"other"},{"x-magpie-work-dir":"project2"}]) {
+    assert.equal((await (await send(change)).json()).choices[0].finish_reason,"tool_calls");
+  }
+  assert.equal(s.log().length,4);
+});
+
+test("stream errors: progress preserves the numeric failure, including real server, rate, auth and timeout statuses", async () => {
+  for (const [code,status,type] of [["rate_limited",429,"rate_limit_error"],["credentials_rejected",401,"authentication_error"],
+    ["network_error",503,"upstream_error"],["timeout",504,"upstream_error"],["cloud_tool_used",400,"invalid_request_error"]]) {
+    let calls = 0;
+    const cli={async run({onProgress}) {
+      calls++;
+      onProgress();
+      throw new CliError("fixture",code,code==="cloud_tool_used"?502:status);
+    }};
+    const chat=createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>Infinity});
+    const response=await chat({model:"m",stream:true,messages:[user("x".repeat(60_000))]},undefined,"route",true);
+    const frames=await events(response);
+    assert.equal(calls,1);
+    assert.equal(response.status,200);
+    assert.equal(frames.length,2);
+    assert.deepEqual([frames[1].error.code,frames[1].error.status,frames[1].error.type],[code,status,type]);
+    assert.equal(frames[1].error.message,`HTTP ${status}: fixture${code==="cloud_tool_used"?" 插件没有另开线程重传历史。":""}`);
+  }
+});
+
+test("long chat: malformed tools can be corrected only on the same thread, with no second upload", async () => {
+  for (const threadId of [undefined,"private"]) {
+    const seen=[];
+    const cli={async run({text,files,resume}) {
+      seen.push({resume,files:files.length,correction:text.includes("CORRECTION")});
+      return {threadId,answer:resume?CALL:`READ: ${files[0].marks.join(",")}\n<tool_call>bad`};
+    }};
+    const chat=createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>Infinity});
+    const reply=await chat({model:"m",tools:[SHELL],messages:[user("x".repeat(60_000))]},undefined,"route",true);
+    if (threadId) {
+      assert.equal((await reply.json()).choices[0].finish_reason,"tool_calls");
+      assert.deepEqual(seen[1],{resume:threadId,files:0,correction:true});
+    } else assert.equal((await reply.json()).error.code,"tool_call_unreadable");
+    assert.equal(seen.length,threadId?2:1);
+  }
+});
+
+test("long chat: only a possible upload suppresses transport retries; preserve the first status and allow fresh input", async () => {
+  for (const [code,status] of [["network_error",503],["timeout",504],["idle_timeout",400],["turn_incomplete",502]]) {
+    let calls=0;
+    const cli={async run({files}) {
+      if (++calls<=2) throw Object.assign(new CliError("fixture",code,status),{sent:calls===2});
+      return {answer:`READ: ${files[0].marks.join(",")}\nnew`};
+    }};
+    const chat=createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>Infinity});
+    const ask=(end="")=>chat({model:"m",messages:[user("x".repeat(50_000)+end)]},undefined,"id",true);
+    for (let i=0;i<2;i++) {
+      const r=await ask();
+      assert.equal(r.status,status);
+      assert.equal((await r.json()).error.code,code);
+    }
+    assert.equal((await (await ask()).json()).error.code,"request_retry_blocked");
+    assert.equal((await ask("continue")).status,200);
+    assert.equal(calls,3);
+  }
 });
 
 test("long input rides one attachment with sentinels, the READ line is checked and stripped", async (t) => {
@@ -494,9 +982,8 @@ test("secrets in the environment don't reach the CLI", async (t) => {
 });
 
 test("guard judgements", () => {
-  const n = ["context-01.txt"];
-  assert.equal(judge(step("curl x"), { names: n }).kind, "cloud");
-  assert.equal(judge({ type: "item.completed", item: { kind: "subagent" } }).kind, "cloud");
+  assert.equal(judge(step("curl x"), strictCloud).kind, "cloud");
+  assert.equal(judge({ type: "item.completed", item: { kind: "subagent" } }, strictCloud).kind, "cloud");
   assert.equal(judge({ type: "session.started", target: null, resumed: true }).kind, "device");
   assert.equal(judge({ type: "session.started", target: null, resumed: true }, { resumed: true }), null);
   assert.equal(judge({ type: "item.completed", item: { kind: "step", tool_name: "generate_image", detail: [{ kind: "note", text: "x" }] } }), null);
@@ -913,7 +1400,7 @@ test("another conversation, an edited reply or a doubtful match never resumes", 
 test("the cloud compacting a long session is let through, and the resume holds", async (t) => {
   const compact = { type: "item.completed", item: { kind: "step", tool_name: "compact_context", title: "x", status: "completed" } };
   assert.equal(judge(compact), null);
-  assert.equal(judge({ ...compact, item: { ...compact.item, detail: [{ kind: "command", text: "ls" }] } }).kind, "cloud");
+  assert.equal(judge({ ...compact, item: { ...compact.item, detail: [{ kind: "command", text: "ls" }] } }, strictCloud).kind, "cloud");
   const { ask, log } = await setup(t, [{ answer: R1 }, { events: [compact], answer: "第二个回答" }]);
   await ask({ messages: [user("问题一")] });
   const r = await (await ask({ messages: [user("问题一"), bot(R1), user("问题二")] })).json();
@@ -923,7 +1410,7 @@ test("the cloud compacting a long session is let through, and the resume holds",
 });
 
 test("a stopped run logs the tool's name and nothing it was given", async (t) => {
-  const { ask, dir } = await setup(t, [{ events: [step("cat SECRET-ARG", "bash")], hang: true }, { answer: "ok" }]);
+  const { ask, dir } = await setup(t, [{ events: [step("cat SECRET-ARG", "bash")], hang: true }, { answer: "ok" }], strictCloud);
   await ask({});
   const text = fs.readFileSync(path.join(dir, "runs.jsonl"), "utf8"), [a, b] = text.trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(a.stoppedBy, "bash");
@@ -1069,6 +1556,58 @@ test("recovery: a rapid replacement waits for stop, checks the exact thread and 
   assert.doesNotMatch(calls[2].input, /withdrawn|context to keep/);
   assert.equal(runsOf(s.dir).at(-1).recovered, true);
   assert.match(fs.readFileSync(path.join(s.dir, "session.log"), "utf8"), /computer session show t0 --json/);
+});
+
+test("recovery: a blocked command on a resumed turn preserves the checkpoint for a verified delta, even after reload", async (t) => {
+  const s=await setup(t,[{answer:LONG},{events:[step("pwd")],hang:true},{answer:CALL}],strictCloud);
+  recoveryCli(s.dir);
+  const first=user("history to keep\n".repeat(4000));
+  const body={tools:[SHELL],messages:[first]};
+  const send=(input)=>s.ask(input,undefined,recoveryHeaders);
+  assert.equal((await send(body)).status,200);
+  body.messages.push(bot(LONG),user("old instruction"));
+  assert.equal((await (await send(body)).json()).error.code,"cloud_tool_used");
+  assert.equal((await (await send(body)).json()).error.code,"request_retry_blocked");
+  await s.p.dispose();
+  const options=fakeOptions(s.dir);
+  const store=JSON.parse(inflateSync(fs.readFileSync(options.sessionStore)));
+  const tip=store.sessions.at(-1);
+  assert.ok(tip.used && tip.interrupted && tip.identified);
+  const p=await plugin({},options);
+  t.after(()=>p.dispose());
+  const loader=await p.auth.loader(s.auth);
+  const next={...body,model:"m1",messages:[first,bot(LONG),user("new instruction")]};
+  const post=()=>loader.fetch("https://x.invalid/v1/chat/completions",{method:"POST",body:JSON.stringify(next),headers:recoveryHeaders});
+  recoveryCli(s.dir,{incognito:null});
+  assert.equal((await (await post()).json()).error.code,"stop_unconfirmed");
+  assert.equal(s.log().length,2);
+  recoveryCli(s.dir);
+  assert.equal((await (await post()).json()).choices[0].finish_reason,"tool_calls");
+  const log=s.log();
+  assert.deepEqual(log.map(resumedFrom),[null,"t0","t0"]);
+  assert.deepEqual(log.map(x=>x.files.length),[1,0,0]);
+  assert.match(log[2].input,/previous turn was interrupted/);
+  assert.match(log[2].input,/new instruction/);
+  assert.doesNotMatch(log[2].input,/old instruction|history to keep/);
+  assert.equal(runsOf(s.dir).at(-1).recovered,true);
+});
+
+test("recovery: a different reported thread or a completed rejected reply never becomes a cancellation candidate", async (t) => {
+  for (const step2 of [{events:[step("ls")],hang:true},{answer:"unread",noRead:true}]) {
+    const s=await setup(t,[{answer:LONG},step2,{answer:"ok"}],strictCloud);
+    if (step2.noRead) recoveryCli(s.dir);
+    const ask=messages=>s.ask({messages},undefined,recoveryHeaders);
+    await ask([user("initial")]);
+    const past=[user("initial"),bot(LONG)];
+    const result=await ask([...past,user("long".repeat(15000))]);
+    assert.equal((await result.json()).error.code,step2.noRead?"context_not_read":"cloud_tool_used");
+    const tip=JSON.parse(inflateSync(fs.readFileSync(fakeOptions(s.dir).sessionStore))).sessions.at(-1);
+    assert.ok(tip.used && !tip.interrupted);
+    assert.equal((await ask([...past,user("new instruction")])).status,200);
+    assert.deepEqual(s.log().map(resumedFrom),[null,"t0",null]);
+    const file=path.join(s.dir,"session.log");
+    if (fs.existsSync(file)) assert.doesNotMatch(fs.readFileSync(file,"utf8"),/session show/);
+  }
 });
 
 test("recovery: both v0.8 used checkpoints and new interrupted checkpoints survive reload", async (t) => {
@@ -1646,6 +2185,68 @@ test("continuity: expired threads start fresh before a single send, parallel ver
   assert.equal(calls,1);
 });
 
+test("catchup: a large gap needs the exact, unused, unambiguous tip, complete calls and a verifiable account route", () => {
+  for (const mode of ["ok","off","anonymous","unidentified","other","alternate","tie","used","cut","system","edit",
+    "short","replace","duplicate","missing","unmatched","wrong-batch","unfinished","duplicate-result","no-input"]) {
+    const sessions=createSessions(), scope=mode==="anonymous"?"":"A";
+    const reply=bot(mode==="short"?"OK":LONG), first={messages:[clock("10"),user("topic")]};
+    const put=(key,body=first)=>sessions.put(key,body,reply,"thread",[],{scope,identified:mode!=="unidentified"});
+    const s=put("m");
+    if (mode==="alternate") put("another",{messages:[user("other work")]});
+    if (mode==="tie") put("m");
+    if (mode==="used") s.used=true;
+    if (mode==="cut") s.cut={hidden:2};
+    const batch=round(1,{parallel:true,value:"long result".repeat(500)});
+    const second=round(mode==="duplicate"?1:2);
+    if(mode==="missing") batch.pop();
+    if(mode==="duplicate-result") batch[2].tool_call_id=batch[1].tool_call_id;
+    if(mode==="wrong-batch") [batch[1],second[1]]=[second[1],batch[1]];
+    if(mode==="unmatched") second[1].tool_call_id="unmatched";
+    if(mode==="unfinished") second.pop();
+    const body={messages:[clock(mode==="system"?"11":"10"),user(mode==="edit"?"topic edit":"topic"),
+      mode==="replace"?bot("changed"):reply,user("next"),...batch,...second,bot("B reply"),user("latest")]};
+    if(mode==="no-input") body.messages.pop();
+    const result=sessions.take("m",body,mode==="other"?"B":scope,undefined,false,undefined,mode!=="off");
+    if(mode==="ok"){
+      assert.equal(result.session,s);
+      assert.ok(result.catchup && result.checkResume);
+      assert.deepEqual(result.fresh,body.messages.slice(3));
+      assert.equal(sessions.take("m",body,scope,undefined,false,undefined,true).session,undefined);
+    }else assert.ok(!result.session,mode);
+  }
+});
+
+test("catchup: inconclusive preflight releases the tip, parallel claim stays local, expired state permits one new send", async () => {
+  for(const expired of [false,true]){
+    const sessions=createSessions();
+    sessions.put("m xhigh",{messages:[user("A-original")]},bot(LONG),"thread-a",[],{scope:"A"});
+    const sent=[];
+    let checks=0, release;
+    const cli={
+      async resumable(thread,model,effort){
+        assert.deepEqual([thread,model,effort],["thread-a","m","xhigh"]);
+        if(++checks===1) throw new CliError("unconfirmed","resume_unconfirmed",400);
+        return new Promise(resolve=>{release=resolve;});
+      },
+      async run({resume,text}){sent.push({resume,text});return {answer:"done",threadId:resume??"new"};},
+    };
+    const chat=createChat({cli,sessions,models:async()=>[{id:"m",efforts:["xhigh"]}],limitOf:()=>Infinity});
+    const body={model:"m",reasoning_effort:"xhigh",messages:[user("A-original"),bot(LONG),user("B".repeat(8000)),bot("answer-B"),user("back on A")]};
+    const send=()=>chat(body,undefined,"A",true);
+    assert.equal((await (await send()).json()).error.code,"resume_unconfirmed");
+    const a=send(), b=await send();
+    assert.equal((await b.json()).error.code,"recovery_in_progress");
+    assert.equal(sent.length,0);
+    release(!expired);
+    assert.equal((await a).status,200);
+    assert.equal(checks,2);
+    assert.equal(sent.length,1);
+    assert.equal(sent[0].resume,expired?undefined:"thread-a");
+    assert.equal(sent[0].text.includes("A-original"),expired);
+    assert.match(sent[0].text,/answer-B[\s\S]+back on A/);
+  }
+});
+
 test("recovery: unconfirmed stop blocks sending, client can retry in the same chat after confirmation", async (t) => {
   const s = await setup(t, [{ answer: LONG }, { hang: true }, { answer: R1 }]);
   await (await interruptTurn(s)).waiting;
@@ -2117,12 +2718,12 @@ test("the guard looks at every event that carries a step, and at what the step s
     "a script shared with a picture's name beside it": did("share_file", { title: "Sharing run.sh", detail: [{ kind: "note", text: "a.png" }] }),
     "a script and a picture": did("share_file", { title: "Sharing run.sh, a.png" }),
   };
-  for (const [name, e] of Object.entries(stops)) assert.ok(judge(e), name);
+  for (const [name, e] of Object.entries(stops)) assert.ok(judge(e, strictCloud), name);
   // shapes seen in real runs, and a failed or verbose step of the same tools
   for (const e of [did("load_skill", { title: "Loading skill media" }), did("load_skill", { title: "Loading skill file-citations" }), did("share_file", { title: "Sharing green-circle.png" }),
     did("share_file", { title: "Sharing plan v1.2 final.mp4" }), did("generate_image", { title: "Generating image", detail: [{ kind: "note", text: "x" }] }),
     did("read", { status: "failed", detail: [{ kind: "note", text: "a" }, { kind: "error", text: "b" }] }), did("grep", { detail: [{ kind: "output", text: "b" }] }),
-    { type: "turn.started" }, { type: "turn.completed", status: "completed" }]) assert.equal(judge(e), null, JSON.stringify(e));
+    { type: "turn.started" }, { type: "turn.completed", status: "completed" }]) assert.equal(judge(e, strictCloud), null, JSON.stringify(e));
   assert.equal(stepName(did(null, { detail: [{ kind: "todos", items: [] }] })), "step:todos");
 });
 
@@ -3203,6 +3804,83 @@ test("tool results: ignore partial or ambiguous batches, nontext, errors, media,
   }
 });
 
+test("history replay: only self-contained, exact, one-hop references; the current batch is independent", () => {
+  const value="  α😀 tabs\t\r\n".repeat(200);
+  const body={messages:[user("inspect"),...round(1,{name:"Bash",value}),...round(2,{value}),
+    ...round(3,{name:"Bash",value}),...round(4,{name:"Bash",value}),...round(5,{name:"Bash",value})]};
+  const original=structuredClone(body);
+  const turn=planToolTurn(body,lookups);
+  const source=turn.replacements.get(body.messages[2]);
+  const id=/^\[History result (H\d+-[a-f0-9]{8})\]\n/.exec(source)[1];
+  assert.ok(source.endsWith(value));
+  assert.ok(!turn.replacements.has(body.messages[4]));
+  for(const i of [6,8]) assert.equal(turn.replacements.get(body.messages[i]),`[Same output as history result ${id} in this request, character for character.]`);
+  assert.ok(!turn.replacements.has(body.messages.at(-1)));
+  assert.equal(turn.stats.historyRefs,2);
+  const saved=[...turn.replacements].reduce((n,[m,s])=>n+m.content.length-s.length,0);
+  assert.equal(turn.stats.historySavedChars,saved);
+  assert.equal(turn.stats.toolResultSavedChars,saved);
+  assert.deepEqual(body,original);
+  const fresh=body.messages.slice(7);
+  const other=planToolTurn(body,lookups,{fresh});
+  assert.doesNotMatch(buildNext(body,{fresh,turn:other}).text,/history result/i);
+  assert.equal(planToolTurn(body,lookups,{compactToolResults:false}).replacements.size,0);
+  assert.throws(()=>measure(body,1000),{code:"context_length_exceeded"});
+});
+
+test("history replay: overlapping Read ranges preserve changed lines, exact numbering, CRLF, tabs and Unicode", () => {
+  const row=n=>`${n}\t${n%5?"😀 中文\tcontent "+n:""}\r`;
+  const a=Array.from({length:120},(_,i)=>row(i+201));
+  const b=Array.from({length:120},(_,i)=>row(i+241));
+  b[39]="280\tchanged\t😀\r";
+  b[40]=b[40].slice(0,-1);
+  const one=a.join("\n"), two=[...b,"361"].join("\n");
+  const body={messages:[user("read"),...round(1,{value:one}),...round(2,{value:two}),user("continue")]};
+  const turn=planToolTurn(body,lookups);
+  const source=turn.replacements.get(body.messages[2]), text=turn.replacements.get(body.messages[4]);
+  const id=/^\[History result (H\d+-[a-f0-9]{8})\]/.exec(source)[1];
+  assert.equal(turn.stats.historyRefs,2);
+  assert.ok(text.includes(`[lines 241-279 identical to history result ${id}]`));
+  assert.ok(text.includes(`[lines 282-320 identical to history result ${id}]`));
+  assert.ok(text.includes("[lines 280-281]\nchanged\t😀\r\n😀 中文\tcontent 281\n"));
+  const rows=text.split("\n").slice(1), restored=[];
+  for(let i=0;i<rows.length;){
+    const m=/^\[lines (\d+)-(\d+)( identical to history result H\d+-[0-9a-f]{8})?\]$/.exec(rows[i++]);
+    if(!m){restored.push(rows[i-1]);continue;}
+    for(let n=+m[1];n<=+m[2];n++)restored.push(m[3]?a[n-201]:`${n}\t${rows[i++]}`);
+  }
+  assert.equal(restored.join("\n"),two);
+  assert.equal(turn.stats.toolResultSavedChars,one.length+two.length-source.length-text.length);
+});
+
+test("history replay: duplicate IDs, errors, media, fake labels and changed output never create references", () => {
+  const text="unchanged".repeat(200);
+  for(const mode of ["duplicate","error","marker","media","nontext","change","incomplete","repeat-result"]){
+    const value=text+({marker:"[History result H1-aabbccdd]",media:"att-ffffffff.jpg"}[mode]??"");
+    const a=round(1,{value}), b=round(mode==="duplicate"?1:2,{value});
+    if(mode==="error") b[1].is_error=true;
+    if(mode==="nontext") b[1].content=[{type:"text",text:value}];
+    if(mode==="change") b[1].content+=" ";
+    if(mode==="incomplete") a[0].tool_calls.push(...round(3)[0].tool_calls);
+    const messages=[user("read"),...a,...b,user("continue")];
+    if(mode==="repeat-result")messages.push({...a[1]});
+    assert.equal(planToolTurn({messages},lookups).replacements.size,0,mode);
+  }
+});
+
+test("history replay: latest user request and complete batch stay inline alongside a large intermediate result", () => {
+  const messages=[user("current goal"),...round(1,{value:"big-output\n".repeat(7500)}),...round(2,{parallel:true,value:"latest result"})];
+  const body={messages,tools:lookups}, turn=planToolTurn(body,lookups);
+  for(const b of [build(body,{turn}),buildNext(body,{fresh:messages,turn})]){
+    assert.equal(b.files.length,1);
+    assert.match(b.files[0].text,/big-output/);
+    assert.doesNotMatch(b.files[0].text,/current goal|latest result/);
+    assert.match(b.text,/current goal[\s\S]+LATEST CLIENT TOOL BATCH[\s\S]+call 1 of 2[\s\S]+latest result[\s\S]+call 2 of 2/);
+    assert.doesNotMatch(b.text,/big-output/);
+    assert.ok(b.text.length<=INLINE_CHARS);
+  }
+});
+
 test("tool results: opt-out restores both original outputs and the original object protocol", async (t) => {
   const s = await setup(t, [{answer:lookupBlock("a","b")},{answer:"ok"}],{compactToolResults:false,optimizeToolRounds:false});
   const messages = [user("inspect")], value="RAW-".repeat(300);
@@ -3400,7 +4078,7 @@ test("an interrupted model turn is never retried, even with a shared read-only r
 });
 
 test("failed remote stop suppresses automatic correction and cannot retry the stop", async (t) => {
-  const s = await setup(t, [{ events: [step("ignored")], hang: true }, { answer: "never" }]);
+  const s = await setup(t, [{ events: [step("ignored")], hang: true }, { answer: "never" }], strictCloud);
   fs.writeFileSync(path.join(s.dir, "fake.mjs"), FAKE
     .replace('say({ type: "turn.cancelled" });', "")
     .replace('say({ credits: fs.existsSync(dir + "/paid") ? 2 : 0 });', 'say({ error: {code: "network_error"} });'));
@@ -3521,9 +4199,9 @@ async function twoProfiles(t, options = {}, script = [{ answer: R1 }]) {
   const imported = await authorize(2, { home: `"${home}"` });
   assert.equal(imported.type, "success", imported.error);
   const b = { ...imported, type: "oauth" };
-  const send = async (auth, body = {}, signal) => {
+  const send = async (auth, body = {}, signal, headers) => {
     const loader = await s.p.auth.loader(async () => auth);
-    return loader.fetch("https://x.invalid/v1/chat/completions", { method: "POST", signal,
+    return loader.fetch("https://x.invalid/v1/chat/completions", { method: "POST", signal, headers,
       body: JSON.stringify({ model: "m1", messages: [user("hi")], ...body }) });
   };
   const bLog = () => fs.existsSync(path.join(home, "log.jsonl"))
@@ -3629,6 +4307,54 @@ test("profiles: the same chat on two accounts resumes only its own thread, inclu
     assert.deepEqual(s.bLog().map(resumedFrom), [null, "b0"]);
     assert.doesNotMatch(JSON.stringify(runsOf(s.dir)), /@|工作 资料/);
   } finally { await p.dispose(); }
+});
+
+test("profiles: A to B rebuild uses only the client request; returning after reload verifies A, sends the missing batch and new media", async (t) => {
+  const s=await twoProfiles(t,{},[{answer:lookupBlock("one","two")},{answer:lookupBlock("three")},{answer:"done"}]);
+  const headers={"x-magpie-session":"same-client"};
+  const value=Array.from({length:650},(_,i)=>`file list from original account ${i}`).join("\n");
+  const messages=[user([inline(PNG),{type:"text",text:"A-original"}]),
+    ...round(1,{value,name:"Bash"}),...round(2,{value,name:"Bash"}),user("start")];
+  const body={messages,tools:lookups};
+  const a=(await (await s.ask(body,undefined,headers)).json()).choices[0].message;
+  assert.equal(a.tool_calls.length,2);
+  messages.push(a,returned(a,1,"second result"),returned(a,0,"external-work\n".repeat(8500)),
+    user([inline(Buffer.concat([PNG,Buffer.from("new")])),{type:"text",text:"B turn"}]));
+  const b=(await (await s.send(s.b,body,undefined,headers)).json()).choices[0].message;
+  const [rebuilt]=s.bLog();
+  assert.equal(resumedFrom(rebuilt),null);
+  assert.equal(rebuilt.files.length,3);
+  assert.ok(rebuilt.input.includes("B turn"));
+  assert.ok(/A-original[\s\S]+History result H\d+-[\da-f]{8}[\s\S]+Same output as history result/.test(rebuilt.files[0][1]));
+  assert.doesNotMatch(rebuilt.input,/immediately preceding/);
+  assert.ok(!fs.existsSync(path.join(s.home,"session.log")));
+  messages.push(b,user("return to A"));
+  await s.p.dispose();
+  recoveryCli(s.dir,{status:"completed"});
+  const reload=await plugin({},fakeOptions(s.dir));
+  t.after(()=>reload.dispose());
+  const loader=await reload.auth.loader(s.auth);
+  const send=async()=> (await (await loader.fetch("https://x.invalid/v1/chat/completions",{
+    method:"POST",headers,body:JSON.stringify({...body,model:"m1"})})).json()).choices[0].message;
+  const next=await send();
+  assert.equal(next.tool_calls[0].function.name,"Read");
+  messages.push(next,returned(next,0,"client confirmed"));
+  assert.equal((await send()).content,"done");
+  const [first,back,final]=s.log();
+  assert.deepEqual(s.log().map(resumedFrom),[null,"t0","t0"]);
+  assert.equal(first.files.length,1);
+  assert.equal(back.files.length,2);
+  assert.notEqual(first.files[0][0],back.files[1][0]);
+  assert.equal(back.files[1][0],rebuilt.files[2][0]);
+  const delta=back.input+back.files[0][1];
+  assert.ok(["return to A",b.content,"second result","external-work"].every(t=>delta.includes(t)));
+  assert.ok(!/A-original|file list from original|History result|immediately preceding/.test(delta));
+  assert.ok(final.input.includes("client confirmed") && !final.files.length);
+  assert.equal(fs.readFileSync(path.join(s.dir,"session.log"),"utf8").trim(),"computer session show t0 --json");
+  const runs=runsOf(s.dir);
+  assert.equal(runs[1].historyRefs,1);
+  assert.equal(runs[2].resumeCheck,"catchup");
+  assert.doesNotMatch(JSON.stringify(runs),/file list from original|A-original|external-work|@example|same-client/);
 });
 
 test("profiles: an account changed during queueing cannot receive the prompt or return another user's usage", async (t) => {

@@ -1,8 +1,9 @@
 // OpenAI chat completions on top of the CLI.
 import { createHash, randomUUID } from "node:crypto";
-import { build, buildNext, forcedTool, measure, RequestError, textOf, turnTools } from "./prompt.mjs";
+import { build, buildNext, forcedTool, INLINE_CHARS, measure, RequestError, textOf, turnTools } from "./prompt.mjs";
 import { createSessions, shape } from "./sessions.mjs";
 import { planToolTurn } from "./results.mjs";
+import { compactRequest, compactRecord, nativeSummary } from "./compact.mjs";
 import { hideTalk, readCalls, repeatCount, validate } from "./toolcalls.mjs";
 import { ASSET_BYTES, ASSET_TOTAL, clean, CliError } from "./cli.mjs";
 import { createMediaCache, normalizeMedia, tagsIn } from "./media.mjs";
@@ -155,33 +156,10 @@ function readJson(text, format) {
 }
 
 const disconnected = () => new CliError("客户端已断开。", "client_closed", 499);
-// Magpie's compact kind is a usage label, not a fetch header. Match only
-// Claude's dedicated final ask, including after joined environment reminders.
-// This affects retries alone. The prompt, tool protocol and reply are unchanged.
-const COMPACT_ASK = "Your task is to create a detailed summary of the conversation so far";
-const COMPACT_FAILURES = new Set(["cloud_tool_used", "device_execution_blocked", "context_not_read",
-  "stop_unconfirmed", "tool_call_unreadable", "tool_call_missing", "empty_answer"]);
-const COMPACT_RETRY_MS = 15_000;
-function compactRequest(body) {
-  const last = body.messages?.at(-1);
-  if (last?.role !== "user" || !body.messages.some((m) => m.role === "assistant")
-    || ![null, undefined, "auto", "none"].includes(body.tool_choice) || jsonFormat(body)) return false;
-  const parts = Array.isArray(last.content) ? last.content : [last.content];
-  for (let i = parts.length - 1; i >= 0; i--) {
-    const text = typeof parts[i] === "string" ? parts[i] : parts[i]?.text;
-    if (typeof text !== "string" || !text.trim()) continue;
-    let lead = text.trimStart();
-    while (lead.startsWith("<system-reminder>")) {
-      const end = lead.indexOf("</system-reminder>");
-      if (end < 0) return false;
-      lead = lead.slice(end + "</system-reminder>".length).trimStart();
-    }
-    if (!lead) continue;
-    return lead.startsWith(COMPACT_ASK)
-      || (lead.startsWith("CRITICAL: Respond with TEXT ONLY") && lead.slice(0, 2048).includes(COMPACT_ASK));
-  }
-  return false;
-}
+const REPLAY_FAILURES = new Set(["cloud_tool_used", "device_execution_blocked", "context_not_read",
+  "stop_unconfirmed", "tool_call_unreadable", "tool_call_missing", "empty_answer", "json_invalid", "answer_changed", "compact_summary_missing"]);
+const UNCERTAIN_SEND = new Set(["network_error", "connection_error", "service_unavailable", "timeout", "idle_timeout", "turn_incomplete"]);
+const RETRY_WINDOW_MS = 15_000;
 
 const stages = {
   prepare: "准备模型和附件", queue: "等待插件空位", account: "核对账号",
@@ -219,14 +197,14 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
   recoverInterrupted = true, progressMs = 15_000, streamToolText = true, optimizeToolRounds = true, compactToolResults = true } = {}) {
   const stopsInFlight = new Map();
   const verifyingThreads = new Set();
-  // Only failed compact requests are remembered. No in-flight lock and no
-  // persistent data. A different account, route, request or model is separate.
-  const compactFailures = new Map();
+  // In-memory only, per CLI profile. Don't stringify a large successful
+  // request just in case it fails. Never reserve an in-flight fingerprint.
+  const failures = new Map();
   // One successful, inline result batch per checkpoint. Never persist extra
   // text or allow a new thread, retry, edited history or recovery to refer back.
   const inlineResults = new WeakMap();
 
-  async function complete(body, signal, scope, onText, onProgress, trace, identified, status, lookup, compact) {
+  async function complete(body, signal, scope, onText, onProgress, trace, identified, status, lookup, retry) {
     const stop = blocked();
     if (stop) throw stop;
     if (!body.messages?.length) throw new RequestError("messages 不能为空。");
@@ -262,6 +240,8 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     const key = tier === "default" ? `${id} ${effort}` : `${baseId} ${effort} ${tier} ${target}`;
     const now = sessions.snapshot(key, body, tools, scope, trace?.stats);
     const measured = measure(body, maxChars, tools, now);
+    const compact = retry.compact;
+    if (compact?.native) compact.record = compactRecord(now, compact);
     const seen = trace ? shape(now) : undefined;
     const canRecover = !!(recoverInterrupted && identified && scope && cli.cancelled);
     const slot = `${scope}\n${key}`;
@@ -278,7 +258,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     if (verifyingThreads.has(slot)) {
       throw new CliError("正在核实原云端会话，本次未重复发送。", "recovery_in_progress", 400);
     }
-    let prior = sessions.take(key, body, scope, now, canRecover, parent);
+    let prior = sessions.take(key, body, scope, now, canRecover, parent, identified && !!cli.resumable);
     if (prior.recovering || prior.checkResume) {
       const recovery = prior.recovering, source = `${prior.session.scope}\n${key}`;
       status?.(recovery ? "checking" : "verifying");
@@ -296,7 +276,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
         } else if (recovery) {
           prior.changes = [INTERRUPTED, prior.changes].filter(Boolean).join("\n\n");
           if (trace) trace.stats.recovered = true;
-        } else if (trace) trace.stats.resumeCheck = prior.reopened ? (parent.move ? "desktop_dir" : "desktop") : "age";
+        } else if (trace) trace.stats.resumeCheck = prior.reopened ? (parent.move ? "desktop_dir" : "desktop") : prior.catchup ? "catchup" : "age";
       } catch (e) {
         sessions.giveBack(prior.session, recovery);
         throw e;
@@ -309,6 +289,28 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
 
     let fix = "", resume = prior.session?.threadId, names = prior.session?.names ?? [], fresh = prior.fresh, changes = prior.changes, resumed = Boolean(resume), result;
     let visible = "", retryRead;
+    // Only the full native TEXT ONLY template can use this path. Claude
+    // still creates its boundary and provides its next conversation normally.
+    // Never bind an extract to a failed cloud thread or replay its output.
+    function compactReply(text, source) {
+      if (signal.aborted) throw disconnected();
+      if (trace) trace.stats.compactSource = source;
+      const message = { role: "assistant", content: text };
+      let usage;
+      if (!body.stream || body.stream_options?.include_usage) {
+        const prompt = promptEstimate(msgs, now) + estimate(JSON.stringify(tools)), out = estimate(JSON.stringify(message));
+        usage = { prompt_tokens: prompt, completion_tokens: out, total_tokens: prompt + out };
+      }
+      return { id: `chatcmpl-${randomUUID()}`, model: id, message, finish: "stop", usage };
+    }
+    function extract(source) {
+      const max = body.max_completion_tokens ?? body.max_tokens;
+      const limit = Number.isSafeInteger(max) ? Math.min(32_000, max) : 32_000;
+      if (!compact.record.usable || limit < 2048) return;
+      const reason = source === "local_cancelled" ? "云端尝试切换设备，已确认会话取消" : "云端未返回完整压缩格式";
+      const text = `<summary>\n本地对话摘录（${reason}，未采用云端回答）。\n${compact.record.render(limit - 128)}\n</summary>`;
+      if (applyStops(text, stops) === text) return compactReply(text, source);
+    }
     for (let attempt = 0; ; attempt++) {
       let ask, verifying, why, json, releaseStop, turn;
       try {
@@ -322,27 +324,33 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
           turn = planToolTurn(body, tools, { optimizeToolRounds, compactToolResults, previous, fresh: resume ? fresh : msgs });
         }
         if (resume) {
-          ask = buildNext(body, { fresh, changes, fix: guidance, tools, names: measured.names, seq: names.length, turn,
+          ask = buildNext(body, { fresh, changes, fix: guidance, tools, names: measured.names, seq: names.length, turn, compact: retry.compact,
             unchangedTools: !attempt && prior.session.tools === now.tools, ...(fresh.length ? newMedia(prior, media, absent) : {}) });
           names = [...names, ...ask.files.map((f) => f.name)];
         } else {
-          ask = build(body, { measured, fix: guidance, media, missing: absent, turn });
+          ask = build(body, { measured, fix: guidance, media, missing: absent, turn, compact: retry.compact });
           names = ask.files.map((f) => f.name);
           resumed = false;
         }
         verifying = ask.marks.length > 0;
+        // Even an inline delta can refer to megabytes of history and old
+        // attachments. Dropping --resume would upload all of them again.
+        if (!attempt && identified && scope) {
+          retry.large = measured.chars > INLINE_CHARS || ask.files.length > 0 || !!prior.session?.names.length;
+          retry.protected = !!retry.compact || retry.large || !!resume;
+        }
         const context = verifying ? { pages: ask.pages, reads: 0, retryRead } : undefined;
-        const buffered = tools.length || verifying || format;
+        const buffered = tools.length || verifying || format || retry.compact;
         const emit = (s) => {
           const text = showable(s, stops);
           if (text.length > visible.length && text.startsWith(visible)) { visible = text; onText(text); }
         };
         if (trace) trace.stats.prepareMs ??= trace.elapsed();
         result = await cli.run({
-          text: ask.text, files: ask.files, names, model: target, effort, resume, signal, scope,
+          text: ask.text, files: ask.files, model: target, effort, resume, signal, scope,
           beforeSend: tier === "default" ? undefined : () => models.checkSpeed?.(baseId, tier, target),
           onText: !buffered && onText ? emit : undefined,
-          onPreview: streamToolText && onText && tools.length && !need && !verifying && !format ? emit : undefined,
+          onPreview: streamToolText && onText && tools.length && !need && !verifying && !format && !retry.compact ? emit : undefined,
           onProgress: buffered ? onProgress : undefined,
           onRead: context ? (count) => { context.reads = count; } : undefined,
           onStatus(stage, limit) {
@@ -361,8 +369,27 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
           if (!e.sent) sessions.giveBack(prior.session, prior.recovering);
           else if (canRecover && e.interrupted) sessions.interrupted(prior.session, scope);
         }
+        if (ask?.native && e.code === "device_execution_blocked" && e.switchThread && compact.record.usable
+          && cli.cancelled && !signal.aborted) {
+          status?.("checking");
+          // Listing devices is separate from switching. A switch still
+          // stops the CLI. Require authoritative private-thread cancellation
+          // before using a local record; a stop request alone proves nothing.
+          let stopped;
+          try { stopped = await cli.cancelled(e.switchThread, target, effort, signal); }
+          catch (checkError) {
+            if (signal.aborted) throw disconnected();
+            // A failed status query is different from an unsent chat. The
+            // original prompt already reached the cloud; protect its retry.
+            throw new CliError(`云端尝试切换设备，无法确认压缩会话已取消（${checkError instanceof CliError ? checkError.code : "check_failed"}）。请核实该会话状态。`, "stop_unconfirmed", 400);
+          }
+          if (stopped) {
+            const local = extract("local_cancelled");
+            if (local) return local;
+          }
+        }
         // a device or an unknown failure is never tried again: the prompt may already have run
-        if (compact || attempt || visible || e.code !== "cloud_tool_used") throw e;
+        if (retry.protected || attempt || visible || e.code !== "cloud_tool_used") throw e;
         fix = FIX.cloud; resume = undefined;
         continue;
       } finally {
@@ -376,13 +403,22 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       const check = checkRead(result, ask);
       if (verifying) trace?.checked(check);
       if (check.issue) {
-        if (attempt || compact) {
+        if (attempt || retry.protected) {
           const reason = check.missing ? `${check.missing}/${ask.marks.length} 个校验码缺失或不匹配` : readIssues[check.issue];
           throw new CliError(`附件读取校验${attempt ? "重试仍" : ""}未通过：${reason}（计划 ${ask.pages} 页，完成 ${result.reads ?? 0} 次读取）。已拒绝本次回答。`, "context_not_read");
         }
         retryRead = check.issue;
         fix = FIX.read(check.issue); resume = undefined;
         continue;
+      }
+      // Even the verified paging fallback for an unusually long template
+      // must never route a historical call through the executable parser.
+      if (compact?.native) {
+        const summary = nativeSummary(applyStops(clean(check.text), stops));
+        if (summary) return compactReply(summary, "model");
+        const local = extract("local_format");
+        if (local) return local;
+        throw new CliError("云端没有返回完整的 <summary>，无法生成适用的本地接续记录。未采用这次回答。", "compact_summary_missing");
       }
       const verified = { ...result, answer: stopBeforeCalls(check.text, stops, tools) };
       // A complete JSON value may contain a literal example of our tool
@@ -400,8 +436,12 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       }
       if (why || (need && !read.calls.length)) {
         if (visible) throw new CliError("已开始返回正文，后续工具请求无效，已停止自动重试。", "tool_call_unreadable");
-        if (compact) throw new CliError("压缩回复中的工具调用未通过校验。", "tool_call_unreadable");
+        if (retry.compact) throw new CliError("压缩回复中的工具调用未通过校验。", "tool_call_unreadable");
         if (attempt) throw new CliError(why ? `模型的${why.startsWith("__") ? "JSON 输出" : "工具调用"}无法使用（${why.replace(/^__(json|schema):?/, "")}），重试后仍然如此。` : "模型没有按要求调用工具，重试后仍然如此。", why?.startsWith("__") ? "json_invalid" : why ? "tool_call_unreadable" : "tool_call_missing");
+        if (retry.protected && !result.threadId) {
+          throw new CliError("回答未通过格式校验，缺少原线程 ID，已停止自动纠错。",
+            why?.startsWith("__") ? "json_invalid" : why ? "tool_call_unreadable" : "tool_call_missing");
+        }
         fix = why === "__json" ? FIX.json : why?.startsWith("__schema:") ? FIX.schema(why.slice(9)) : why ? (tools.length ? FIX.call(why) : FIX.off) : FIX.none;
         resume = result.threadId; fresh = []; changes = "";
         continue;
@@ -433,7 +473,15 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     }
   }
 
-  const failure = (e) => ({ error: { message: e instanceof CliError || e instanceof RequestError ? e.message : "插件内部错误。", type: e.status === 401 ? "authentication_error" : e.status < 500 ? "invalid_request_error" : "upstream_error", code: e.code ?? "internal_error" } });
+  // After a heartbeat the HTTP status is fixed. Magpie reads the numeric
+  // status from the error event to classify and record the actual failure.
+  function failure(e) {
+    const status = e.status ?? 500;
+    const type = status === 401 ? "authentication_error" : status === 429 ? "rate_limit_error"
+      : status < 500 ? "invalid_request_error" : "upstream_error";
+    const message = e instanceof CliError || e instanceof RequestError ? e.message : "插件内部错误。";
+    return { error: { status, type, code: e.code ?? "internal_error", message } };
+  }
   const errorResponse = (e) => Response.json(failure(e), {
     status: e.status ?? 500, headers: e.retryAfter ? { "Retry-After": String(e.retryAfter) } : {},
   });
@@ -446,23 +494,34 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     const signal = clientSignal ? AbortSignal.any([clientSignal, gone.signal]) : gone.signal;
     const trace = onRun ? startTrace(onRun) : undefined;
     async function run(onText, onProgress, status) {
-      const compact = claudeLead && identified && !!scope && compactRequest(body);
+      const compact = claudeLead && identified && !!scope && !jsonFormat(body) && compactRequest(body);
+      const retry = { compact, protected: !!compact };
+      if (trace && compact) trace.stats.compact = compact.joined ? "joined" : "direct";
       let key;
-      if (compact) {
-        key = createHash("sha256").update(scope).update("\0").update(JSON.stringify(body)).digest("hex");
+      const fingerprint = () => key ??= createHash("sha256").update(scope).update("\0").update(JSON.stringify(body)).digest("hex");
+      if (identified && scope && failures.size) {
         const now = performance.now();
-        for (const [id, expiry] of compactFailures) if (expiry <= now) compactFailures.delete(id);
-        if (compactFailures.has(key)) {
-          throw new RequestError("同一压缩请求刚刚失败，15 秒内不重复提交。本次未发送到云端。", "compact_retry_blocked");
+        for (const [id, previous] of failures) {
+          if (previous.expiry <= now) failures.delete(id);
+          else if (previous.scope === scope && id === fingerprint()) {
+            throw new RequestError(`同一${compact ? "压缩" : ""}请求刚刚失败（${previous.code}），15 秒内不重复提交。本次未发送到云端。`,
+              compact ? "compact_retry_blocked" : "request_retry_blocked");
+          }
         }
       }
       try {
-        return await complete(body, signal, scope, onText, onProgress, trace, identified, status, lookup, compact);
+        return await complete(body, signal, scope, onText, onProgress, trace, identified, status, lookup, retry);
       } catch (e) {
-        if (!compact || !COMPACT_FAILURES.has(e.code)) throw e;
-        compactFailures.set(key, performance.now() + COMPACT_RETRY_MS);
-        if (compactFailures.size > 64) compactFailures.delete(compactFailures.keys().next().value);
-        throw new RequestError(`${e.message} 为避免重复消耗额度，插件没有自动重发压缩请求。`, e.code);
+        if (!retry.protected || signal.aborted) throw e;
+        // A transport failure can follow an accepted upload. Preserve its
+        // original status; suppress only an identical immediate resubmission.
+        const uncertain = e.sent && (compact || retry.large) && UNCERTAIN_SEND.has(e.code);
+        if (!uncertain && !REPLAY_FAILURES.has(e.code)) throw e;
+        failures.set(fingerprint(), { scope, code: e.code, expiry: performance.now() + RETRY_WINDOW_MS });
+        if (failures.size > 64) failures.delete(failures.keys().next().value);
+        if (uncertain) throw e;
+        const note = compact ? "插件没有自动重发压缩请求。" : "插件没有另开线程重传历史。";
+        throw new RequestError(`${e.message} ${note}`, e.code);
       }
     }
     const created = Math.floor(Date.now() / 1000);
@@ -522,7 +581,10 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       trace?.finish(null, e);
       gone.abort();
       if (!opened) { opened = true; closed = true; open(errorResponse(e)); return; }
-      put(`data: ${JSON.stringify(failure(e))}\n\n`);
+      // Some gateway paths forward only the message after hiding progress.
+      const { error } = failure(e);
+      error.message = `HTTP ${error.status}: ${error.message}`;
+      put(`data: ${JSON.stringify({ error })}\n\n`);
     }).finally(() => { clearInterval(beat); clearInterval(notify); if (!closed) { closed = true; ctl.close(); } });
     return ready;
   };

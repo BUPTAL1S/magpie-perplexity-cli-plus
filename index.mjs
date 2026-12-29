@@ -131,6 +131,7 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
     accounts.set(email, limits);
     const checkIdentity = (signal) => checkAccount(cli, email, signal);
     const cli = createCli({ ...cliOptions, home, sharedQueue, checkIdentity, limits,
+      guardCloudTools: own.guardCloudTools === true,
       timeoutMs: own.timeoutMs ?? 600_000, lingerMs: own.lingerMs,
       idleTimeoutMs: integer(own.idleTimeoutMs, undefined, 0, 2_147_483_647),
       stopOnCredits: own.stopOnCredits === true, chargeCheckMs: own.chargeCheckMs });

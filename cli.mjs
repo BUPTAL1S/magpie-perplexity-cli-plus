@@ -167,7 +167,7 @@ const exits = new Set();
 function onProcessExit() { for (const cleanup of exits) cleanup(); }
 
 export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, maxQueued,
-  sharedQueue, limits = requestLimits(), checkIdentity,
+  sharedQueue, limits = requestLimits(), checkIdentity, guardCloudTools = false,
   stopOnCredits = false, chargeCheckMs = 5000, timeoutMs = 600_000, idleTimeoutMs,
   lingerMs = 60_000, configFile, onRun = () => {} }) {
   const children = new Set(), dirs = new Set();
@@ -340,6 +340,8 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
       if (state?.id !== thread) break;
       if (["completed", "failed"].includes(state.status)) return false;
       if (["cancelled", "canceled"].includes(state.status)) {
+        if (typeof state.incognito !== "boolean" || typeof state.model !== "string" || !state.model
+          || (effort && (typeof state.effort !== "string" || !state.effort))) break;
         return state.incognito === true && !state.archived && state.model === model
           && (!effort || state.effort === effort);
       }
@@ -373,7 +375,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
   }
 
   // → { answer, threadId, reads, searched }. onText gets the answer as it grows.
-  async function run({ text, files = [], model, effort, resume, names = files.map((f) => f.name), signal, scope, beforeSend, onText, onPreview, onProgress, onStatus, onRead, log = {}, report = onRun }) {
+  async function run({ text, files = [], model, effort, resume, signal, scope, beforeSend, onText, onPreview, onProgress, onStatus, onRead, log = {}, report = onRun }) {
     const refused = blocked();
     if (refused) throw refused;
     const queued = Date.now();
@@ -483,14 +485,19 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
           if (["turn.cancelled", "turn.completed", "turn.failed"].includes(e.type)) ended = e.type;
           continue;
         }
-        if (e.item && !started) {
+        if ((e.item || e.tool_name) && !started) {
           halt(new CliError("安全停止：会话没有说明在哪里运行。插件只允许云端运行。", "device_execution_blocked"));
           continue;
         }
-        const bad = judge(e, { names, resumed: Boolean(resume), assetsDir });
+        const bad = judge(e, { guardCloudTools, resumed: Boolean(resume), assetsDir });
         if (bad) {
           stoppedBy ??= stepName(e);
-          halt(new CliError(bad.kind === "device" ? `安全停止：${bad.why}。插件只允许云端运行。` : `${bad.why}，已停止；没有采用它的结果。`, bad.kind === "device" ? "device_execution_blocked" : "cloud_tool_used"));
+          const error = new CliError(bad.kind === "device" ? `安全停止：${bad.why}。插件只允许云端运行。` : `${bad.why}，已停止；没有采用它的结果。`, bad.kind === "device" ? "device_execution_blocked" : "cloud_tool_used");
+          // Only for a read-only stop check. A device switch never makes
+          // the thread resumable, even after cancellation.
+          if (bad.switchRequested && started && !guardCloudTools && validThread(threadId)
+            && (!resume || threadId === resume)) error.switchThread = threadId;
+          halt(error);
           continue;
         }
         const item = e.item;
@@ -603,7 +610,11 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
     } catch (e) {
       outcome = e.code ?? "error";
       e.sent = Boolean(child?.pid); // the cloud may have seen this turn, unless the CLI never started
-      if (resume && threadId === resume && ["client_closed", "idle_timeout", "timeout", "turn_cancelled"].includes(outcome)
+      // A locally blocked cloud command can cancel a resumed turn too. This
+      // flag only permits a later read-only cancellation check, never a send.
+      const interrupted = failure?.code === "cloud_tool_used"
+        || ["client_closed", "idle_timeout", "timeout", "turn_cancelled"].includes(outcome);
+      if (interrupted && validThread(resume) && threadId === resume
         && (!ended || ended === "turn.cancelled" || ended === "cancelled")) e.interrupted = true;
       throw e;
     } finally {

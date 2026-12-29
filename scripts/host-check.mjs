@@ -41,28 +41,55 @@ if (args[0] === "login") {
   ...(id === "a" ? [] : [{ model: "only-" + id, efforts: [] }])] });
 else if (args[0] === "account") emit({ signed_in: id !== "c" || fs.existsSync(path.join(home, "approved")), email: id + "@example.invalid" });
 else if (args[1] === "usage") emit({ balance: { credits: 0 }, included: { kind: "weekly", percent_used: { a: 10, b: 65, c: 85 }[id] } });
-else if (args[1] === "session" && args[2] === "show" && args[3] === "thread-a")
+else if (id === "a" && args[1] === "session" && args[2] === "show" && args[3] === "thread-a")
   emit({ id:"thread-a", status:"completed", incognito:true, model:"fixture", effort:"high" });
 else if (args[1] === "exec") {
   const input = fs.readFileSync(0, "utf8"), next = args.includes("--resume");
   const moved = next && input.includes("MOVE_IN_PROJECT");
   const reopened = next && input.includes("DESKTOP_FOLLOW_UP");
-  const compact = next && input.includes("Your task is to create a detailed summary of the conversation so far");
-  if (compact && (!moved || !input.includes("replace_all") || args.includes("--attach"))) process.exit(3);
+  const compact = input.includes("Your task is to create a detailed summary of the conversation so far");
+  const returned = input.includes("ACCOUNT_RETURN");
+  if (compact && (!input.startsWith("CURRENT TASK:") || !input.includes("== COMPACTION REQUEST"))) process.exit(3);
+  if (compact && next && (!moved || !input.includes("replace_all") || args.includes("--attach"))) process.exit(3);
+  if (returned && (!next || id!=="a" || input.includes("FIRST_ACCOUNT") || !input.includes("profile-b"))) process.exit(3);
+  if (input.includes("NEW_ACCOUNT") && id==="b" && (next || !input.includes("FIRST_ACCOUNT") || !input.includes("Same output as history result"))) process.exit(3);
   if (reopened && input.includes("READ_OK")) process.exit(3);
   if (moved && (!input.includes("READ_OK") || input.includes("original work"))) process.exit(3);
-  if (next && !moved && !reopened && (!input.includes("READ_OK") || !input.includes("[Read: consecutive") || !input.includes("1 lookup in 1 batch"))) process.exit(2);
-  if (!input.includes("<tool_call>[")) process.exit(9);
+  if (next && !moved && !reopened && !returned && (!input.includes("READ_OK") || !input.includes("[Read: consecutive") || !input.includes("1 lookup in 1 batch"))) process.exit(2);
+  const archive=args.includes("--attach")&&compact?fs.readFileSync(args[args.indexOf("--attach")+1],"utf8"):"";
+  if (!input.includes("<tool_call>[") && !archive.includes("<tool_call>[")) process.exit(9);
+  if (compact && archive && (!archive.includes("arguments JSON schema:") || input.includes("READ-CHECK") || !input.includes("CLIENT TRANSCRIPT EXCERPTS"))) process.exit(11);
   if (input.includes("host-private-session")) process.exit(4);
   if (next && args[args.indexOf("--resume") + 1] !== "thread-" + id) process.exit(7);
   const deep = ["xhigh", "max"].includes(args[args.indexOf("--effort") + 1]);
   if (!next && args.includes("--timeout") === deep) process.exit(8);
   emit({ type: "session.started", thread_id: "thread-" + id, target: next ? null : "cloud", resumed: next });
+  if (compact || returned || input.includes("WORKER_TRUE")) {
+    const step=(tool_name,command)=>emit({type:"item.completed",item:{kind:"step",tool_name,status:"completed",
+      detail:command?[{kind:"command",text:command},{kind:"output",text:"not a client tool result"}]:[]}});
+    step("bash","true");
+    if (compact) {
+      step("compact_context");
+      step("bash","pwd; ls -la; rg --files | head");
+      step("list_agents");
+      step("device_list");
+      step("list_devices");
+    }
+  }
+  if (input.includes("READ_FAILURE_FIXTURE")) {
+    if (!args.includes("--attach") || (input.match(/offset \\d+ limit \\d+/g) ?? []).length !== 26) process.exit(10);
+    emit({type:"item.started",item:{kind:"step",id:"r0",tool_name:"read",status:"pending"}});
+    for (let i=0; i<23; i++) emit({type:"item.completed",item:{kind:"step",id:"r"+i,tool_name:"read",status:"completed"}});
+    emit({type:"item.completed",item:{id:"a",kind:"answer_markdown",markdown:"unsafe text"}});
+    emit({type:"turn.completed"});
+    process.exit(0);
+  }
   const block = (...calls) => "<tool_call>" + JSON.stringify(calls.map(args=>({ name: "Read", arguments: args }))) + "</tool_call>";
   const file_path = ${JSON.stringify(file)};
   const chosen = next ? "" : args[args.indexOf("--model") + 1];
   const markdown = ["accelerated", "burst"].includes(chosen) ? chosen + ":" + args[args.indexOf("--effort") + 1]
-    : id !== "a" ? "profile-" + id : compact ? "native result" : moved ? "moved" : reopened ? "continued" : next ? "已完成"
+    : id !== "a" ? "profile-" + id : compact ? (input.includes("FABLE_FIXTURE")?"wrong project answer"
+      : input.includes("REMINDER: Do NOT")?"<summary>native result</summary>":"native result") : moved ? "moved" : reopened ? "continued" : next ? "已完成"
     : input.includes("READ_OK") ? "独立会话" : input.includes("EDIT_TEST")
       ? "<tool_call>" + JSON.stringify({name:"Edit",arguments:{file_path,old_string:"x",new_string:"y"}}) + "</tool_call>"
       : block({ file_path, offset: "1" }, { offset: 1, file_path });
@@ -181,6 +208,74 @@ try {
   assert.equal(log[5].delivery, "tool_loop");
   assert.deepEqual(log.slice(6, 9).map((r) => r.serviceTier), ["priority", "priority", "ultrafast"]);
   assert.equal(log[9].attempt, 0);
+  const long = {reasoning_effort:"xhigh",messages:[{role:"user",content:"a".repeat(2_110_000)},
+    {role:"assistant",content:"past"},{role:"user",content:"READ_FAILURE_FIXTURE"}]};
+  const failed = (status, worker="one", account=a) => ask(true,"long-chat",status,account,long,
+    {"x-magpie-session":"long-chat","x-magpie-caller-agent":"claude","x-magpie-subagent":worker});
+  const raw=await failed(200);
+  assert.doesNotMatch(raw,/unsafe text|\[DONE\]|"tool_calls"/);
+  const {error}=JSON.parse(raw.trim().split("\n\n").at(-1).slice(6));
+  assert.deepEqual([error.status,error.type,error.code],[400,"invalid_request_error","context_not_read"]);
+  assert.match(error.message,/26 页.*23 次读取/);
+  assert.equal(JSON.parse(await failed(400)).error.code,"request_retry_blocked");
+  for (const [worker,account] of [["two",a],["one",b]]) {
+    assert.match(await failed(200,worker,account),/"code":"context_not_read"/);
+  }
+  const failures=fs.readFileSync(options.runLog,"utf8").trim().split("\n").slice(log.length).map(JSON.parse);
+  assert.deepEqual(failures.map(f=>f.attempt),[1,0,1,1]);
+  assert.ok(failures.filter(f=>f.attempt).every(f=>f.readCheck==="missing_line" && f.reads===23 && f.files===1));
+  console.log("Long chat: explicit stream error, 23 of 26 reads, one upload per route, local duplicate refusal, independent accounts and workers.");
+  const sessionName=randomUUID(), route={"x-magpie-session":sessionName,"x-magpie-caller-agent":"claude"};
+  const joined=["earlier user text","CRITICAL: Respond with TEXT ONLY.",
+    "Your task is to create a detailed summary of the conversation so far.",
+    "This summary should be thorough.","Your summary should include all steps.","<summary>example</summary>",
+    "REMINDER: Do NOT call tools. Respond with a <summary> in the requested format."].join("\n");
+  const compacted=await ask(true,sessionName,200,a,{messages:[messages[0],{role:"assistant",content:"prior"},
+    {role:"user",content:joined}],reasoning_effort:"xhigh"},route);
+  assert.match(compacted,/native result/);
+  assert.doesNotMatch(compacted,/not a client tool result|cloud_tool_used/);
+  assert.equal(JSON.parse(fs.readFileSync(options.runLog,"utf8").trim().split("\n").at(-1)).compact,"joined");
+  for(const malformed of [false,true]){
+    const id=randomUUID(), history=[
+      {role:"user",content:"preserve latest state"},
+      {role:"assistant",content:"work so far".repeat(180000)},
+      {role:"user",content:"follow-up"}, {role:"assistant",content:"tests pending"},
+      {role:"user",content:(malformed?"FABLE_FIXTURE\n":"")+joined+"\n<system-reminder>environment</system-reminder>"},
+    ];
+    const request={messages:history,reasoning_effort:"xhigh"};
+    const result=await ask(true,id,200,a,request,{...route,"x-magpie-session":id});
+    assert.ok(result.includes("[DONE]")&&result.includes("<summary>")&&result.includes("</summary>"));
+    assert.doesNotMatch(result,/READ:|READ-CHECK|wrong project answer|device_execution_blocked|"tool_calls"/);
+    if (malformed) assert.ok(result.includes("本地对话摘录")&&result.includes("tests pending"));
+    else assert.ok(result.includes("native result"));
+    const entry=JSON.parse(fs.readFileSync(options.runLog,"utf8").trim().split("\n").at(-1));
+    assert.equal(entry.compactSource,malformed?"local_format":"model");
+    assert.equal(entry.files,1);
+    assert.equal(entry.attempt,1);
+    const follow=await ask(false,id,200,a,{messages:[{role:"user",content:"post-compaction continuation"}]},
+      {...route,"x-magpie-session":id});
+    assert.equal(JSON.parse(follow).choices[0].finish_reason,"tool_calls");
+  }
+  console.log("Native compact: model summary and labeled local extract on long transcripts, trailing reminders, device enumeration and post-boundary tools.");
+  const worker=await ask(false,sessionName,200,a,{messages:[{role:"user",content:"WORKER_TRUE"}]},
+    {...route,"x-magpie-subagent":"child"});
+  assert.equal(JSON.parse(worker).choices[0].finish_reason,"tool_calls");
+  const alternating=[{role:"user",content:"FIRST_ACCOUNT"}], key=randomUUID();
+  const turn=async(account)=>JSON.parse(await ask(false,key,200,account,{messages:alternating,reasoning_effort:"high"},
+    {"x-magpie-session":key})).choices[0].message;
+  const initial=await turn(a);
+  const value="returned value ".repeat(450);
+  alternating.push(initial,{role:"tool",tool_call_id:initial.tool_calls[0].id,content:value},
+    {...request,tool_calls:[{id:"fixture-read",type,function:fn}]},{role:"tool",tool_call_id:"fixture-read",content:value},
+    {role:"user",content:"NEW_ACCOUNT"});
+  const middle=await turn(b);
+  assert.equal(middle.content,"profile-b");
+  alternating.push(middle,{role:"user",content:"ACCOUNT_RETURN"});
+  assert.equal((await turn(a)).content,"已完成");
+  const [rebuild,back]=fs.readFileSync(options.runLog,"utf8").trim().split("\n").slice(-2).map(JSON.parse);
+  assert.ok(!rebuild.resumed && rebuild.historyRefs===1 && rebuild.historySavedChars>6000);
+  assert.ok(back.resumed && back.resumeCheck==="catchup" && back.files===0);
+  console.log("Cloud tool events: worker true, joined native compact, verified A-B-A with a large gap and same-request history references.");
   if (process.platform === "win32") {
     const parent = randomUUID(), child = randomUUID(), sessionId = `local_${randomUUID()}`;
     const root = path.join(dir, "Claude-3p", "claude-code-sessions", randomUUID(), randomUUID());
