@@ -103,8 +103,8 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
   const defaultHome = own.pplxHome ?? process.env.PPLX_HOME;
   const cliOptions = { bin: resolveBin(own.bin), binArgs: own.binArgs, configFile: path.join(HERE, "cli-config.toml") };
   const sharedQueue = createQueue({
-    limit: integer(own.maxConcurrent, 2, 1, 1000), serialAccounts: own.stopOnCredits === true,
-    queueMs: integer(own.queueMs, 120_000, 1, 2_147_483_647), maxQueued: integer(own.maxQueued, 64, 0, 1000),
+    limit: own.maxConcurrent, serialAccounts: own.stopOnCredits === true,
+    queueMs: integer(own.queueMs, undefined, 1, 2_147_483_647), maxQueued: integer(own.maxQueued, undefined, 0, 1000),
   });
   const profiles = new Map(), accounts = new Map();
   let defaultSessions, closed = false;
@@ -141,6 +141,7 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
           : (defaultSessions ??= createSessions({ storeFile: sessionStore }));
         state.chat = createChat({ cli, models, limitOf: maxCharsOf, blocked: cli.blocked, sessions,
           onRun, mediaCache, loopLimit, loopTools, recoverInterrupted: own.recoverInterrupted !== false,
+          optimizeToolRounds: own.optimizeToolRounds !== false, compactToolResults: own.compactToolResults !== false,
           streamToolText: own.streamToolText !== false, progressMs: integer(own.progressMs, 15_000, 0, 2_147_483_647) });
         return state.chat(body, signal, scope, identified);
       },

@@ -77,7 +77,7 @@ magpie claude perplexity-cli/pplx_asi_gpt_6_2_sol
 - **恢复上一次完成的进度。** 如果有明确的 Magpie 会话标识和匹配的历史快照，插件会等待上一轮停止请求完成，核实账号，再用 `computer session show` 检查对应的云端会话。确认取消且模型和推理强度匹配后，续接原线程，并说明未完成的请求已作废，以客户端当前提供的消息和工具结果为准。v0.8 遗留的已用快照也会经过这项检查。
 - **区分 Claude 对话和云端线程。** 普通快照一小时内有效；有明确会话标识且记录了中止的快照，恢复期限延长到上次完成回答后两小时。首轮就中止、快照过期、切换账号或历史不再匹配时，下一条指令可能在同一 Claude 对话内重新建立云端线程并上传历史。停止未确认时请先核实状态，避免连续重发。
 - **等待时查看进度。** 流式请求默认等 15 秒后在思考区提示当前阶段，阶段不变时约每分钟提醒一次。`[Perplexity]` 表示插件状态，客户端可能将提示计入实时 token 计数，也可能折叠这个区域。此计数无法代表云端生成速度或账单。提示不会拼进回答正文、工具参数或结构化 JSON。非流式请求没有实时提示。
-- **`xhigh` 和 `max` 等待首段回答不限时。** 从启动对话 CLI 到收到第一段非空回答，插件不设截止时间，也不向 CLI 传入 `--timeout`。会话启动、读取附件、处理步骤、空输出和等待提示都不会提前启动计时。可以随时手动中止；一直没有回答的请求会持续占用一个并发名额。客户端、网关或云端服务仍可能断开连接。
+- **`xhigh` 和 `max` 等待首段回答不限时。** 从启动对话 CLI 到收到第一段非空回答，插件不设截止时间，也不向 CLI 传入 `--timeout`。会话启动、读取附件、处理步骤、空输出和等待提示都不会提前启动计时。一直没有回答时，CLI 进程会继续运行，可以随时手动中止。客户端、网关或云端服务仍可能断开连接。
 - **长时间无进展。** `xhigh` 和 `max` 收到首段非空回答后，其他推理强度从 CLI 启动时起，默认连续 180 秒没有进展时中断，最长运行 600 秒。新步骤、变化的处理记录和回答会重置无进展计时。发生超时时，有会话 ID 就请求云端停止，插件不会自行重发。
 
 ## Fast 与 Ultrafast
@@ -198,12 +198,15 @@ $env:MPC_PLUGIN = $PWD.Path
 - `pplxHome`：默认账号的 CLI 配置目录。未设置时使用 `PPLX_HOME` 或 CLI 默认目录。`profilesDir` 指定新建浏览器登录目录的本地绝对路径，已有绑定保持原路径。
 - `showSpeedModels`：默认 `false`。开启后，账号支持的 Fast 和 Ultrafast 会额外列为可选模型。
 - `routeByUsage`：默认 `true`，允许 Magpie 按套餐已用百分比路由。`stopOnCredits` 默认 `false`，开启后的行为见[积分与隐私](#积分与隐私)。
-- `maxConcurrent`：默认 `2`，所有账号共享的对话并发上限。`maxQueued` 默认 `64`，设为 `0` 时忙碌就立即拒绝。Magpie 还可能有自己的排队限制。
-- `queueMs`：默认 `120000`，等待插件空位的最长时间。`timeoutMs` 默认 `600000`，`xhigh` / `max` 从 CLI 首次返回非空回答起计时，其余推理强度从 CLI 启动起计时。两者单位均为毫秒。
+- `maxConcurrent`：**默认不限制并发**。省略或设为 `0` 时，插件不限制同时运行的对话数，也不向 Magpie 声明每账号上限。设为正整数可自行限制所有账号合计的并发数。Magpie 中自行设置的限制及 Perplexity 服务端限流仍然有效。并行请求会启动多个 CLI 进程，可能更快消耗额度。
+- `maxQueued` 和 `queueMs`：仅在自设并发上限或启用 `stopOnCredits` 导致排队时生效。默认最多排队 `64` 个请求、等待 `120000` 毫秒。`maxQueued: 0` 表示需要等待时立即拒绝。
+- `timeoutMs`：默认 `600000` 毫秒，`xhigh` / `max` 从 CLI 首次返回非空回答起计时，其余推理强度从 CLI 启动起计时。
 - `recoverInterrupted`：默认 `true`。设为 `false` 可关闭已中止线程的恢复检查，不影响正常续接。
 - `idleTimeoutMs`：默认 `180000` 毫秒，`0` 关闭此检测。与 `timeoutMs` 一样，显式设置也不会限制 `xhigh` / `max` 等待首段回答的时间。
 - `progressMs`：默认 `15000` 毫秒，检查是否需要提示等待状态的间隔；同一阶段的重复提示至少间隔约一分钟。`0` 关闭提示，保留连接心跳。
 - `streamToolText`：默认 `true`。有可选工具时，允许提前显示连续两次 CLI 输出中一致的正文开头。设为 `false` 可等整轮校验后再显示。
+- `optimizeToolRounds`：默认 `true`。有 `Read`、`Glob` 或 `Grep` 且允许自动选工具时，提示模型合并独立查询、只补查缺失信息。仍遵守客户端的串行限制。设为 `false` 恢复原有提示。
+- `compactToolResults`：默认 `true`。在发给 CLI 的提示中简写重复结果、连续行号、重复行和路径前缀。需要逐行核对原始输出时可设为 `false`。不改变客户端历史、工具权限、`contextChars` 检查或 `usage` 估算。
 - `loopTools`：默认 `["Read","Glob","Grep"]`，工具名区分大小写。`loopLimit` 默认 `4`，可设为 `3`–`100`；`0` 同时关闭提醒和暂停。
 - `contextChars`：默认 `2000000` 字符，按每 2 个字符约 1 token 向 Magpie 报告。它限制插件接受的输入量，模型自身的窗口和实际可读长度另有限制。
 - `mediaCacheMB`：默认 `32` MiB，范围 `0`–`256`。`0` 关闭内存附件缓存。
@@ -232,7 +235,7 @@ Windows 默认依次查找 `%LOCALAPPDATA%\perplexity\cli\current`、`%USERPROFI
 
 ### 出现 `busy` 或 `rate_limited`？
 
-`busy` 表示等待队列已满或等待超时，可减少并行子任务。`rate_limited` 表示账号限流，插件按 `retry_after` 暂停该账号的新请求和排队请求，缺省 60 秒。响应尚未开始时返回 HTTP 429 和 `Retry-After`。插件不会自动重发被限流的对话。
+`busy` 表示插件等待队列已满或等待超时，本次对话尚未发送。请检查 `maxConcurrent` 和 `stopOnCredits`。`rate_limited` 表示账号限流，插件按 `retry_after` 暂停该账号的新请求和排队请求，缺省 60 秒。响应尚未开始时返回 HTTP 429 和 `Retry-After`。插件不会自动重发被限流的对话。
 
 ### 取消、超时或收到 `stop_unconfirmed` 后能立即重试吗？
 
@@ -240,7 +243,7 @@ Windows 默认依次查找 `%LOCALAPPDATA%\perplexity\cli\current`、`%USERPROFI
 
 ### 如何升级或回退？
 
-等任务结束，保留已导入的文件夹路径，更新文件后在插件页关闭再开启，刷新模型。v0.9 可读取 v0.3–v0.8 的会话缓存。v0.6 之前的版本无法读取较长会话的共享前缀格式；来回切换版本时可分别指定 `sessionStore`。**回退到 v0.7 之前，请先在 Magpie 移除额外账号**，旧版只使用默认 CLI 登录。
+等任务结束，保留已导入的文件夹路径，更新文件后在插件页关闭再开启，刷新模型。v0.10 可读取 v0.3–v0.9 的会话缓存。v0.6 之前的版本无法读取较长会话的共享前缀格式；来回切换版本时可分别指定 `sessionStore`。**回退到 v0.7 之前，请先在 Magpie 移除额外账号**，旧版只使用默认 CLI 登录。
 
 ## 工作原理与限制
 
@@ -252,6 +255,8 @@ Claude Code / Claude Desktop
 ```
 
 插件向 Magpie 提供 `GET /v1/models` 和 `POST /v1/chat/completions`。新会话在空临时目录中运行 `perplexity computer exec --device cloud --no-project --incognito --on-interaction fail`。每轮使用独立 CLI 进程，匹配到会话时通过 `--resume` 续接。插件使用自己的 [CLI 配置](cli-config.toml)，不改写用户的 `config.toml`。
+
+按[官方无人值守运行说明](https://github.com/perplexityai/perplexity/blob/main/docs/automation/headless-exec.md)，`exec` 处理一条提示后退出，`--json` 用于输出事件。当前 CLI 没有公开可在同一进程内连续提交多轮提示的脚本接口。`--resume` 复用云端线程，每次发送前仍核对账号。`--plain` 用于交互终端，`perplexity connect` 用于连接设备，插件不会开启设备连接。
 
 <details>
 <summary>模型、速度和会话续接</summary>
@@ -267,6 +272,9 @@ Claude Code / Claude Desktop
 <summary>工具调用、流式输出和协议兼容性</summary>
 
 - 客户端工具定义写入提示词。模型通过 `<tool_call>` 文本块提出请求，插件将其转换成标准 `tool_calls`。工具是否执行由客户端决定。模型对协议的遵循程度会影响可靠性。
+- 有可选查询工具且允许并行时，优先提示模型在单个块的 JSON 数组中一次提出独立请求，保留单对象和多个块的解析。按可用参数建议合并附近的 `Read` 范围或用 `Grep` 返回必要上下文。拿到完整结果后提示模型利用已有信息，避免反复扫描。依赖前一步结果的操作仍应分轮；实际轮数由模型与任务决定。
+- `compactToolResults` 只处理调用和结果可一一对应的完整批次。长文本中，`Read` 的连续行号按最多 32 行一组标明范围；`Glob`、`Grep`、`Bash`、`PowerShell` 的相邻相同行或共同路径前缀可用次数或前缀说明表示。保留行序、缩进和不同的内容。媒体、结构化 JSON 文档、带错误标记的结果和无法确认的格式原样发送。
+- 对上述工具，收到实际新结果后才比较全文。同名工具的大段输出完全一致时，可标注同批次或上一个批次中的来源编号。跨批次引用只用本次插件运行期间、同一线程上轮成功内联发送且自身未引用其他结果的内容。历史发生变化、恢复中止或插件重载后不跨批引用。不会凭参数重复就跳过本地执行。模型可能误读简写或忘记旧内容，必要时关闭该选项。
 - 同一回复中，工具名和规范化参数相同的调用只交付一次。对象键顺序不影响去重，数组顺序和字符串内容保留。并行工具结果按 ID 匹配并保留原调用顺序。插件校验常见类型、必填项、长度、数值范围、`enum`、`const` 和简单对象的 `additionalProperties`，复杂规则和工具权限仍由客户端校验。
 - 默认监测的工具连续两轮参数及结果均相同时，下一轮会提示模型换方法。达到 `loopLimit` 后，插件在调用 CLI 前返回 HTTP 400 `tool_loop`。新用户指令、参数或结果变化、结果不齐都会打断计数。请谨慎监测需要正常重复的轮询和写入工具。
 - 普通文本随 CLI 输出转发。工具定义未变的续接只重复简短的调用规则。工具可选时，稳定的正文开头可先显示，遇到标签或反引号就等待校验。工具参数始终整批校验后交付。强制工具、附件读取校验和结构化 JSON 仍会缓冲。流开始后的错误通过流内事件报告。特定格式错误最多自动纠正一次；已发送可见正文后停止自动纠错。云端改写已显示的文字时返回 `answer_changed`，不会保存不一致的快照。
@@ -297,6 +305,7 @@ Claude Code / Claude Desktop
 - 从取得空位开始计时：`accountCheckMs` 为账号核对耗时，`execMs`、`sessionMs`、`firstStepMs`、`firstMs` 和 `turnEndMs` 依次记录启动 CLI、收到会话 ID、首次处理进展、首次非空回答和轮次结束事件的时间点。缺少对应事件时省略。`drainMs` 是结束事件到 CLI 退出的耗时；`maxGapMs` 是最长无进展时间，`idleMs` 是最后生效的无进展时限。单位均为毫秒。
 - `firstVisibleMs`、`toolReadyMs`、`totalMs` 从插件收到对话请求算起，分别记录首次可见正文、工具参数校验完成并交付、请求结束的时间，包含纠错。空进度事件不计入可见正文，耗时不含客户端渲染和工具执行。
 - `historyHits`、`mediaHits`、`mediaRetries`、`repeats`、`toolCount` 记录历史复用、附件命中、下载重试、连续相同轮数和工具数。`delivery` 记录最终结果或 `retry`，本地拒绝记为 `attempt: 0`。
+- `lookupBatches` 和 `lookupCalls` 统计最近连续含查询的完整批次数和查询次数。`toolResultChars`、`toolResultSavedChars` 和 `toolResultRefs` 记录本次处理的字符串结果原长、正文减少的字符数和整份结果引用次数。字符计数按 JavaScript 字符串长度计算，不含标题、调用规则或附件分页开销，不能据此推算积分。
 
 </details>
 
@@ -348,7 +357,7 @@ With `recoverInterrupted: true` (default), the plugin matches the latest checkpo
 
 `progressMs` defaults to `15000`. Streaming requests can show status in a separate thinking block. Unchanged stages repeat about once a minute. Clients may hide these notices or count them in the live token display. JSON responses and assistant text stay clean.
 
-With `xhigh` or `max`, the plugin waits indefinitely for the first nonempty CLI answer. It omits `--timeout` and starts both `idleTimeoutMs` (default 180 seconds) and `timeoutMs` (default 600 seconds) only after the first nonempty answer arrives. Steps, notifications and empty output do not start these timers. Other efforts retain both limits from CLI startup. Set `idleTimeoutMs` to `0` to disable idle detection. A silent turn holds a slot until it ends or you cancel; clients, gateways and the cloud service can still disconnect. The plugin never automatically replays a timeout.
+With `xhigh` or `max`, the plugin waits indefinitely for the first nonempty CLI answer. It omits `--timeout` and starts both `idleTimeoutMs` (default 180 seconds) and `timeoutMs` (default 600 seconds) only after the first nonempty answer arrives. Steps, notifications and empty output do not start these timers. Other efforts retain both limits from CLI startup. Set `idleTimeoutMs` to `0` to disable idle detection. A silent turn keeps its CLI process running until it ends or you cancel; clients, gateways and the cloud service can still disconnect. The plugin never automatically replays a timeout.
 
 ### Fast and Ultrafast
 
@@ -374,10 +383,14 @@ Read the current options with `magpie plugin options <plugin-path>`. Supply the 
 - `pplxHome` selects the default login; `profilesDir` sets the root for new browser profiles. `showSpeedModels` defaults to `false`.
 - `routeByUsage` defaults to `true`. Magpie can use the included usage percentage for routing. At 100%, it may consider that plan exhausted even with paid credits left. Set this option to `false` for display only. The credit balance is informational.
 - `stopOnCredits` defaults to `false`. When enabled, sends are serialized per account. Completed answers return immediately. By default, the plugin waits five seconds before checking session usage. Queued turns and corrections wait. A charge (`credits_spent`) or unknown result (`credits_unverified`) pauses that account until you check usage and reload. **This cannot prevent the first charge or guarantee free usage.**
-- `maxConcurrent` defaults to `2` across accounts; `maxQueued` to `64` (`0` rejects when busy). `queueMs` defaults to `120000` and `timeoutMs` to `600000`. Waiting sessions and subagents take turns. Cooldowns and credit protection are per email within the plugin instance.
+- `maxConcurrent` defaults to unlimited (omitted or `0`). Set a positive integer to cap simultaneous turns across accounts. The plugin declares no per-account limit to Magpie. Magpie settings and Perplexity rate limits still apply. Parallel turns start separate CLI processes and may consume quota faster.
+- `maxQueued` (default `64`, `0` rejects when busy) and `queueMs` (default `120000` milliseconds) only apply when an explicit cap or `stopOnCredits` causes a wait. Waiting sessions and subagents take turns. Cooldowns and credit protection are per email within the plugin instance.
+- `optimizeToolRounds` defaults to `true`. With optional lookup tools, the model is encouraged to group independent requests, use focused ranges and check only missing information. Serial and forced tool choices still apply. The model decides how many rounds to use.
+- `compactToolResults` defaults to `true`. The CLI prompt can group consecutive `Read` line numbers and repeated rows or path prefixes in `Glob`, `Grep`, `Bash` and `PowerShell` results. Identical output from the same tool may reference a result in the current batch or the previous successful inline batch on the same thread. References never chain or survive a reload. The client always controls execution. Set this option to `false` for verbatim output. History matching, input limits and usage estimates use the original messages.
 - `loopTools` defaults to `["Read","Glob","Grep"]`. After two identical completed rounds the model is prompted to change approach. `loopLimit` defaults to `4` and accepts `3`–`100` or `0` to disable detection. A `tool_loop` response means the request stopped locally. Send a new instruction to continue.
 - `contextChars` defaults to `2000000`. The advertised context estimate assumes two characters per token. `mediaCacheMB` defaults to `32` MiB (`0`–`256`). Use `0` to disable attachment reuse.
 - `sessionStore` and `modelCache` accept file paths or `false` to disable their respective disk caches. `runLog` is off by default. An absolute path enables JSON Lines diagnostics including `model`, `serviceTier`, `accountCheckMs`, `queueMs`, `firstVisibleMs`, `toolReadyMs`, `totalMs` and cache counters.
+- `lookupBatches` and `lookupCalls` count recent consecutive lookup batches and calls. `toolResultChars`, `toolResultSavedChars` and `toolResultRefs` measure result text length, characters saved and exact references. These counters exclude prompt formatting and do not measure billing.
 
 ### Local data and upgrades
 
@@ -390,6 +403,7 @@ Update the existing folder between tasks, toggle the plugin off and on, then ref
 ### How it works and known limits
 
 - Magpie translates client protocols to Chat Completions. Each turn starts `perplexity computer exec` in a temporary folder. New sessions use `--device cloud --no-project --incognito --on-interaction fail`. Matching conversations use `--resume` with incremental changes. Switching account, model, speed or effort can open a new thread and resend history.
+- The [official headless interface](https://github.com/perplexityai/perplexity/blob/main/docs/automation/headless-exec.md) runs one prompt and exits. `--json` streams output events. There is no documented persistent multi-prompt input channel. The plugin uses cloud thread continuity and checks the account before each send. It does not automate the interactive terminal or enable a device connection.
 - The model requests client tools through `<tool_call>` text blocks. The plugin validates, deduplicates and converts them to `tool_calls`. The client controls execution and permissions. Complex schemas still need client validation. Full call examples in prose may trigger a call or an error. Tags in a complete structured JSON reply remain data.
 - Plain text streams as it arrives. With optional tools, `streamToolText` defaults to `true` and can release prose confirmed by a second update before the first markup. Tool arguments, mandatory calls, verified attachments and JSON wait for validation. An unchanged tool catalog needs only a short reminder on resume. A malformed result may trigger one correction before visible output. The plugin checks cloud tool events and tries to stop disallowed commands or device use. A cloud action may already have happened when its event arrives.
 - `stop`, `response_format`, `parallel_tool_calls` and `stream_options.include_usage` are supported. Token caps are guidance and `usage` is estimated. Sampling parameters, penalties, `logprobs`, `seed` and `n > 1` are ignored.

@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { build, buildNext, forcedTool, measure, RequestError, textOf, turnTools } from "./prompt.mjs";
 import { createSessions, shape } from "./sessions.mjs";
+import { planToolTurn } from "./results.mjs";
 import { hideTalk, readCalls, repeatCount, validate } from "./toolcalls.mjs";
 import { ASSET_BYTES, ASSET_TOTAL, clean, CliError } from "./cli.mjs";
 import { createMediaCache, normalizeMedia, tagsIn } from "./media.mjs";
@@ -179,9 +180,12 @@ async function prepare(body, id, models, signal, cache, scope, stats, tier) {
 
 export function createChat({ cli, models, limitOf, blocked = () => null, sessionStore, onRun,
   sessions = createSessions({ storeFile: sessionStore }), mediaCache = createMediaCache(), loopLimit = 4, loopTools,
-  recoverInterrupted = true, progressMs = 15_000, streamToolText = true } = {}) {
+  recoverInterrupted = true, progressMs = 15_000, streamToolText = true, optimizeToolRounds = true, compactToolResults = true } = {}) {
   const stopsInFlight = new Map();
   const verifyingThreads = new Set();
+  // One successful, inline result batch per checkpoint. Never persist extra
+  // text or allow a new thread, retry, edited history or recovery to refer back.
+  const inlineResults = new WeakMap();
 
   async function complete(body, signal, scope, onText, onProgress, trace, identified, status) {
     const stop = blocked();
@@ -257,16 +261,21 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     let fix = "", resume = prior.session?.threadId, names = prior.session?.names ?? [], fresh = prior.fresh, changes = prior.changes, resumed = Boolean(resume), result;
     let visible = "";
     for (let attempt = 0; ; attempt++) {
-      let ask, verifying, why, json, releaseStop;
+      let ask, verifying, why, json, releaseStop, turn;
       try {
         if (signal.aborted) throw disconnected();
         const guidance = [warning, fix].filter(Boolean).join("\n\n");
+        if (!attempt) {
+          const previous = resume && !changes && !prior.how && !prior.recovering && prior.session.tools === now.tools
+            ? inlineResults.get(prior.session) : undefined;
+          turn = planToolTurn(body, tools, { optimizeToolRounds, compactToolResults, previous, fresh });
+        }
         if (resume) {
-          ask = buildNext(body, { fresh, changes, fix: guidance, tools, names: measured.names, seq: names.length,
+          ask = buildNext(body, { fresh, changes, fix: guidance, tools, names: measured.names, seq: names.length, turn,
             unchangedTools: !attempt && prior.session.tools === now.tools, ...(fresh.length ? newMedia(prior, media, absent) : {}) });
           names = [...names, ...ask.files.map((f) => f.name)];
         } else {
-          ask = build(body, { measured, fix: guidance, media, missing: absent });
+          ask = build(body, { measured, fix: guidance, media, missing: absent, turn });
           names = ask.files.map((f) => f.name);
           resumed = false;
         }
@@ -291,7 +300,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
           },
           report: trace?.report,
           log: trace ? { attempt: attempt + 1, chars: ask.text.length + ask.files.reduce((n, f) => n + (f.text?.length ?? f.buf?.length ?? 0), 0),
-            effort, miss: prior.miss, diff: prior.diff, changed: prior.changed, how: prior.how, shape: seen } : undefined,
+            effort, miss: prior.miss, diff: prior.diff, changed: prior.changed, how: prior.how, shape: seen, ...turn?.stats } : undefined,
         });
       } catch (e) {
         if (!attempt && resume) {
@@ -352,7 +361,8 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       if (result.threadId) {
         // the definitions the session was really given
         const told = body.tool_choice !== "none" ? undefined : resumed ? prior.session.tools : [];
-        sessions.put(key, body, message, result.threadId, names, { now, tools: told, cut, scope });
+        const saved = sessions.put(key, body, message, result.threadId, names, { now, tools: told, cut, scope });
+        if (saved && calls.length && !cut && !verifying && turn?.sources.size) inlineResults.set(saved, turn.sources);
       }
       let usage;
       if (!body.stream || body.stream_options?.include_usage) {

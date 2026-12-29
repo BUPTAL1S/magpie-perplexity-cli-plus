@@ -42,17 +42,18 @@ else if (args[0] === "account") emit({ signed_in: id !== "c" || fs.existsSync(pa
 else if (args[1] === "usage") emit({ balance: { credits: 0 }, included: { kind: "weekly", percent_used: { a: 10, b: 65, c: 85 }[id] } });
 else if (args[1] === "exec") {
   const input = fs.readFileSync(0, "utf8"), next = args.includes("--resume");
-  if (next && !input.includes("READ_OK")) process.exit(2);
+  if (next && (!input.includes("READ_OK") || !input.includes("[Read: consecutive") || !input.includes("1 lookup in 1 batch"))) process.exit(2);
+  if (!input.includes("<tool_call>[")) process.exit(9);
   if (input.includes("host-private-session")) process.exit(4);
   if (next && args[args.indexOf("--resume") + 1] !== "thread-" + id) process.exit(7);
   const deep = ["xhigh", "max"].includes(args[args.indexOf("--effort") + 1]);
   if (!next && args.includes("--timeout") === deep) process.exit(8);
   emit({ type: "session.started", thread_id: "thread-" + id, target: next ? null : "cloud", resumed: next });
-  const block = (args) => "<tool_call>" + JSON.stringify({ name: "Read", arguments: args }) + "</tool_call>";
+  const block = (...calls) => "<tool_call>" + JSON.stringify(calls.map(args=>({ name: "Read", arguments: args }))) + "</tool_call>";
   const file_path = ${JSON.stringify(file)};
   const chosen = next ? "" : args[args.indexOf("--model") + 1];
   const markdown = ["accelerated", "burst"].includes(chosen) ? chosen + ":" + args[args.indexOf("--effort") + 1]
-    : id !== "a" ? "profile-" + id : next ? "已完成" : input.includes("READ_OK") ? "独立会话" : block({ file_path, offset: "1" }) + block({ offset: 1, file_path });
+    : id !== "a" ? "profile-" + id : next ? "已完成" : input.includes("READ_OK") ? "独立会话" : block({ file_path, offset: "1" }, { offset: 1, file_path });
   emit({ type: "item.updated", item: { id: "a", kind: "answer_markdown", markdown: markdown.slice(0, 7) } });
   emit({ type: "item.completed", item: { id: "a", kind: "answer_markdown", markdown } });
   emit({ type: "turn.completed" });
@@ -93,6 +94,7 @@ try {
   assert.ok((await rpc("callback", { session: session.session })).ok);
   const row = (await rpc("providers", {})).find((p) => p.id === provider);
   assert.ok(row.signedIn && !row.fellBack);
+  assert.equal(row.maxConcurrency ?? 0, 0, "no plugin-imposed per-account cap");
   assert.equal(row.single, false);
   assert.equal(row.methods.length, 3);
   assert.deepEqual(row.models.map((m) => [m.id, m.variants]), [[model, ["low", "high", "xhigh", "max"]]]);
@@ -135,7 +137,7 @@ try {
   assert.equal(fn.name, "Read");
   assert.deepEqual(JSON.parse(fn.arguments), { file_path: file, offset: 1 });
   messages.push({ role: "assistant", content: null, tool_calls: [{ id, type, function: fn }] },
-    { role: "tool", tool_call_id: id, content: "READ_OK" });
+    { role: "tool", tool_call_id: id, content: Array.from({length:120}, (_,i)=>`${i+1}\tREAD_OK ${i}`).join("\n") });
   assert.equal(JSON.parse(await ask(false, "host-private-session-2")).choices[0].message.content, "独立会话");
   for (const [key, id] of [[b, "b"], [c, "c"]]) {
     assert.equal(JSON.parse(await ask(false, undefined, 200, key)).choices[0].message.content, `profile-${id}`);
@@ -162,11 +164,12 @@ try {
   assert.ok(log[0].toolReadyMs >= 0 && log[0].firstVisibleMs == null);
   assert.ok(!log[2].resumed && !log[3].resumed);
   assert.ok(log[4].firstVisibleMs >= 0 && log[4].resumed);
+  assert.ok(log[4].toolResultSavedChars > 0 && log[4].lookupBatches === 1);
   assert.equal(log[5].attempt, 0);
   assert.equal(log[5].delivery, "tool_loop");
   assert.deepEqual(log.slice(6, 9).map((r) => r.serviceTier), ["priority", "priority", "ultrafast"]);
   assert.equal(log[9].attempt, 0);
-  console.log("Magpie host: three fixture accounts, per-account models and quota, Fast, Ultrafast, effort deadlines, A-B-C-A dispatch, tools, resume, loop guard and timing passed.");
+  console.log("Magpie host: three fixture accounts, per-account models and quota, Fast, Ultrafast, effort deadlines, A-B-C-A dispatch, batched calls, result compaction, resume, loop guard and timing passed.");
 } finally {
   child.stdin.end();
   try { await exit; } finally {

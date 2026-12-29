@@ -386,9 +386,11 @@ export function createSessions({ storeFile } = {}) {
     // `tools`: the definitions the session was really given. `cut`: what of the reply the client never got, as counts.
     put(key, body, reply, threadId, names, { now = snapshot(body), tools = now.tools, cut, scope } = {}) {
       const msgs = reply ? [...now.msgs, canon(reply)] : now.msgs;
-      held.push({ key, threadId, names, at: Date.now(), system: now.system, msgs, tools, ...(cut ? { cut } : {}), ...(scope ? { scope } : {}) });
+      const saved = { key, threadId, names, at: Date.now(), system: now.system, msgs, tools, ...(cut ? { cut } : {}), ...(scope ? { scope } : {}) };
+      held.push(saved);
       if (held.length > SESSIONS) held.splice(Math.max(0, held.findIndex((s) => s.used)), 1);
       persist();
+      return saved;
     },
   };
 }

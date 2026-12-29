@@ -1,6 +1,6 @@
 {
   "name": "magpie-perplexity-cli-plus",
-  "version": "0.9.2",
+  "version": "0.10.1",
   "description": "Unofficial Magpie provider for the Perplexity CLI, with native Windows support and client-side tools",
   "type": "module",
   "main": "./index.mjs",
@@ -14,6 +14,7 @@
     "platform.mjs",
     "profiles.mjs",
     "prompt.mjs",
+    "results.mjs",
     "sessions.mjs",
     "speeds.mjs",
     "toolcalls.mjs",
@@ -48,7 +49,6 @@
       "zh": "非官方插件：支持 Windows 原生 Perplexity CLI、多账号登录、Fast / Ultrafast 和客户端工具。",
       "en": "Unofficial Perplexity CLI provider with native Windows support, multiple accounts, Fast / Ultrafast and client-side tools"
     },
-    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%23334155'/%3E%3Cpath d='M34 44l22 20-22 20M68 86h28' fill='none' stroke='%23fff' stroke-width='9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E",
-    "maxConcurrency": 2
+    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%23334155'/%3E%3Cpath d='M34 44l22 20-22 20M68 86h28' fill='none' stroke='%23fff' stroke-width='9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
   }
 }

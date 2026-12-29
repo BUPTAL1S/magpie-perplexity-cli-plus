@@ -90,7 +90,10 @@ export function idleLimit(configured, effort, waitingForAnswer) {
 
 // FIFO within a project/session/subagent, round-robin between backlogged
 // scopes. A lone scope can use every available slot.
-export function createQueue({ limit, maxQueued, queueMs, serialAccounts = false }) {
+export function createQueue({ limit, maxQueued = 64, queueMs = 120_000, serialAccounts = false } = {}) {
+  // Only an explicit positive limit queues independent turns. Credit checks
+  // can still hold their own account without blocking other accounts.
+  const capacity = Number.isSafeInteger(limit) && limit > 0 ? limit : Infinity;
   const groups = new Map();
   const occupied = new Set();
   let active = 0, waiting = 0, last, closed = false;
@@ -100,10 +103,10 @@ export function createQueue({ limit, maxQueued, queueMs, serialAccounts = false 
     last = scope;
     if (serialAccounts) occupied.add(account);
   }
-  function acquire(scope, signal, account) {
+  function acquire(scope, signal, account, onStatus) {
     if (closed) throw closing();
     if (signal?.aborted) throw disconnected();
-    if (active < limit && !occupied.has(account)) { enter(scope, account); return Promise.resolve(); }
+    if (active < capacity && !occupied.has(account)) { enter(scope, account); return Promise.resolve(); }
     if (waiting >= maxQueued) throw new CliError("插件排队请求已满，请稍后再试。", "busy", 429);
     return new Promise((resolve, reject) => {
       const queue = groups.get(scope) ?? [];
@@ -123,6 +126,7 @@ export function createQueue({ limit, maxQueued, queueMs, serialAccounts = false 
       queue.push(leave);
       groups.set(scope, queue);
       waiting++;
+      try { onStatus?.("queue"); } catch { /* progress is optional */ }
     });
   }
 
@@ -155,13 +159,13 @@ export function createQueue({ limit, maxQueued, queueMs, serialAccounts = false 
 const exits = new Set();
 function onProcessExit() { for (const cleanup of exits) cleanup(); }
 
-export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs = 120_000, maxQueued = 64,
+export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, maxQueued,
   sharedQueue, limits = requestLimits(), checkIdentity,
   stopOnCredits = false, chargeCheckMs = 5000, timeoutMs = 600_000, idleTimeoutMs,
   lingerMs = 60_000, configFile, onRun = () => {} }) {
   const children = new Set(), dirs = new Set();
   const shutdown = new AbortController();
-  const queue = sharedQueue ?? createQueue({ limit: stopOnCredits ? 1 : maxConcurrent, maxQueued, queueMs });
+  const queue = sharedQueue ?? createQueue({ limit: maxConcurrent, serialAccounts: stopOnCredits, maxQueued, queueMs });
   let closed = false, cancelDelay;
   const blocked = () => closed ? closing() : limits.blocked() ?? limits.chargeError?.();
 
@@ -343,8 +347,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent = 2, queueMs 
     const refused = blocked();
     if (refused) throw refused;
     const queued = Date.now();
-    onStatus?.("queue");
-    await queue.acquire(scope, signal, limits);
+    await queue.acquire(scope, signal, limits, onStatus);
     const began = Date.now();
     let outcome = "error", detail, firstMs, accountCheckMs, stoppedBy;
     let dir, child, threadId, timer, idle, onAbort, linger, cut = false, finish;

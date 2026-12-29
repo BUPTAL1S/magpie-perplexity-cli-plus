@@ -14,7 +14,8 @@ import { judge, stepName } from "./guard.mjs";
 import { deflateSync, inflateSync } from "node:zlib";
 import { createSessions } from "./sessions.mjs";
 import { readCatalog } from "./speeds.mjs";
-import { build, INLINE_CHARS, LINE_CHARS, measure } from "./prompt.mjs";
+import { build, buildNext, INLINE_CHARS, LINE_CHARS, measure } from "./prompt.mjs";
+import { planToolTurn } from "./results.mjs";
 import { readCalls, repeatCount, validate } from "./toolcalls.mjs";
 import { childEnv, localWindowsPath, safeWindowsName, windowsBin } from "./platform.mjs";
 import { cliError, createCli, createQueue, idleLimit } from "./cli.mjs";
@@ -2099,6 +2100,56 @@ test("official Magpie session hook scopes identical histories and leaves unrelat
   assert.ok(log().every((l) => !l.input.includes("host private")));
 });
 
+test("concurrency: omitted and zero limits admit work without a queue or a fixed fallback cap", async () => {
+  for (const options of [{}, { limit: 0 }]) {
+    const q = createQueue({ ...options, maxQueued: 0 });
+    const stages = [], account = {};
+    for (let i = 0; i < 1024; i++) await q.acquire("same", undefined, account, (s) => stages.push(s));
+    assert.deepEqual(stages, []);
+    assert.throws(() => q.acquire("cancelled", AbortSignal.abort(), account), { code: "client_closed" });
+    q.close();
+    assert.throws(() => q.acquire("late"), { code: "shutting_down" });
+    for (let i = 0; i < 1024; i++) q.release(account);
+  }
+});
+
+test("concurrency: one main request and six subagents can all run before the first finishes", async (t) => {
+  const s = await setup(t, [{ hold: true, answer: "done" }], { maxQueued: 0 });
+  // Avoid concurrent writes to the same fixture log on Windows.
+  fs.writeFileSync(path.join(s.dir, "fake.mjs"), FAKE
+    .replace('"/log.jsonl"', '"/started-" + process.pid')
+    .replace('thread_id: "t" + n', 'thread_id: "t" + process.pid'));
+  const started = () => fs.readdirSync(s.dir).filter((n) => n.startsWith("started-"));
+  const cancel = new AbortController();
+  const calls = Array.from({ length: 7 }, (_, i) => s.ask({}, i === 1 ? cancel.signal : undefined, {
+    "x-magpie-session": "main", ...(i ? { "x-magpie-subagent": `worker-${i}` } : {}),
+  }));
+  try {
+    await waitForRun(started, 6);
+    assert.equal(started().length, 7);
+    cancel.abort();
+    assert.equal((await calls[1]).status, 499);
+  } finally {
+    fs.writeFileSync(path.join(s.dir, "continue"), "");
+  }
+  const results = await Promise.all(calls);
+  assert.deepEqual(results.map((r) => r.status), [200, 499, 200, 200, 200, 200, 200]);
+  assert.equal(started().length, 7);
+});
+
+test("concurrency: opting into credit checks only holds the affected account", async () => {
+  const q = createQueue({ serialAccounts: true, queueMs: 1000 });
+  const stages = [];
+  await q.acquire("main", undefined, "a");
+  const next = q.acquire("worker", undefined, "a", (s) => stages.push(s));
+  for (const account of ["b", "c", "d"]) await q.acquire("other", undefined, account);
+  assert.deepEqual(stages, ["queue"]);
+  q.release("a");
+  await next;
+  for (const account of ["a", "b", "c", "d"]) q.release(account);
+  q.close();
+});
+
 test("backlogged subagents take turns, preserve FIFO and remove cancelled requests", async () => {
   const q = createQueue({ limit: 1, maxQueued: 5, queueMs: 5000 });
   await q.acquire("a");
@@ -2222,6 +2273,198 @@ function round(n, { name = "Read", file = "a.ts", value = "same content", parall
   const results = calls.map(({ id }, i) => ({ role: "tool", tool_call_id: id, content: i ? "other" : value }));
   return [{ role: "assistant", content: null, tool_calls: calls }, ...(n % 2 ? results.reverse() : results)];
 }
+
+const lookups = [
+  { name: "Read", parameters: { type: "object", required: ["file_path"],
+    properties: { file_path: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" } } } },
+  { name: "Grep", parameters: { properties: { context: { type: "integer" } } } },
+];
+const lookupBlock = (...paths) => `<tool_call>${JSON.stringify(paths.map((file_path) => ({ name: "Read", arguments: { file_path } })))}</tool_call>`;
+const returned = (m, i, content) => ({ role: "tool", tool_call_id: m.tool_calls[i].id, content });
+
+test("tool planning: one validated parallel batch, focused ranges, then only missing facts", async (t) => {
+  const s = await setup(t, [{ answer: lookupBlock("a", "b", "a") }, { answer: lookupBlock("c") }, { answer: "done" }]);
+  const messages = [user("inspect")];
+  for (const n of [2, 1, 0]) {
+    const r = await s.ask({ messages, tools: lookups });
+    const m = (await r.json()).choices[0].message;
+    assert.equal(m.tool_calls?.length ?? 0, n);
+    messages.push(m);
+    for (let i = n - 1; i >= 0; i--) messages.push(returned(m, i, `result ${i}`));
+  }
+  const [a,b,c] = s.log();
+  for (const {input} of [a,b,c]) assert.match(input, /<tool_call>\[\{.*\}\]<\/tool_call>/);
+  assert.match(a.input, /offset\/limit.*Grep context/);
+  assert.match(b.input, /2 lookups in 1 batch.*gaps or changes/);
+  assert.match(c.input, /3 lookups in 2 batches.*Avoid another broad scan/);
+  assert.deepEqual(s.log().map(resumedFrom), [null, "t0", "t1"]);
+  assert.deepEqual(runsOf(s.dir).map(r => r.lookupBatches), [0,1,2]);
+  const bad = readCalls(lookupBlock("a", null), lookups);
+  assert.ok(bad.broken && !bad.calls.length);
+});
+
+test("tool planning: respects serial, mandatory and unavailable tools, resets after user input and never forces a file", () => {
+  const messages = [user("inspect"), ...round(1), ...round(2)];
+  function next(extra, options) {
+    const body = { messages, tools: lookups, ...extra }, fresh = [body.messages.at(-1)];
+    const turn = planToolTurn(body, lookups, { fresh, ...options });
+    return buildNext(body, { fresh, turn, unchangedTools:true });
+  }
+  const serial = next({ parallel_tool_calls: false }).text;
+  assert.match(serial, /at most ONE/);
+  assert.doesNotMatch(serial, /<tool_call>\[|Group all independent/);
+  for (const tool_choice of ["required", {function:{name:"Read"}}, "none"]) {
+    const input = next({tool_choice}).text;
+    assert.match(input, tool_choice === "none" ? /No client tools/ : /MUST request/);
+    assert.doesNotMatch(input, /Group all|gaps or changes|<tool_call>\[/);
+  }
+  assert.doesNotMatch(next({ messages:[...messages, user("change"), ...round(3)] }).text, /2 batches/);
+  assert.doesNotMatch(next({}, {optimizeToolRounds:false}).text, /lookups in|<tool_call>\[/);
+  const base = next({}), room = INLINE_CHARS - base.text.length + 30;
+  const almost = next({messages:[...messages.slice(0,-1), {...messages.at(-1),content:"x".repeat(room)}]});
+  assert.equal(almost.files.length, 0);
+  assert.doesNotMatch(almost.text, /Avoid another broad scan/);
+});
+
+test("tool results: reverse order, exact copies avoid an attachment; the raw size limit and original history stay intact", async (t) => {
+  const value = "sensitive-marker-" + "ä😀 ".repeat(5200);
+  const s = await setup(t, [{answer:lookupBlock("a","b")}, {answer:"ok"}]);
+  const body = { messages: [user("inspect")], tools: lookups };
+  const m = (await (await s.ask(body)).json()).choices[0].message;
+  body.messages.push(m, returned(m, 1, value), returned(m, 0, value));
+  const original = structuredClone(body);
+  assert.throws(() => measure(body, 36_000), {code:"context_length_exceeded"});
+  assert.equal((await s.ask(body)).status,200);
+  const next = s.log()[1];
+  assert.equal(next.files.length,0);
+  assert.match(next.input,/Read \(call 2 of 2\)\nsensitive-marker-/);
+  assert.match(next.input,/Read \(call 1 of 2\)\n\[Same output as Read call 2 in this result batch/);
+  assert.equal(next.input.split(value).length,2);
+  const store = JSON.parse(inflateSync(fs.readFileSync(path.join(s.dir,"sessions.store"))));
+  const held = store.sessions.at(-1).msgs;
+  for (const i of [2,3]) assert.equal(store.strings[store.messages[held[i]].text],value.trim());
+  assert.deepEqual(body, original);
+  const log = runsOf(s.dir)[1];
+  assert.equal(log.toolResultChars, 2 * value.length);
+  assert.equal(log.toolResultRefs, 1);
+  assert.ok(log.toolResultSavedChars > 20_000);
+  assert.doesNotMatch(JSON.stringify(log),/sensitive-marker/);
+});
+
+test("tool results: one-hop equality uses the last successful inline batch only, even with different call IDs", async (t) => {
+  const value = "output-".repeat(150), s = await setup(t,[{answer:lookupBlock("a")}],{loopLimit:0});
+  const messages = [user("inspect")];
+  for (const output of [value, value, value, value+" ", value+" "]) {
+    const m = (await (await s.ask({ messages, tools:lookups })).json()).choices[0].message;
+    messages.push(m,returned(m,0,output));
+  }
+  await s.ask({ messages, tools:lookups });
+  const requests = s.log().slice(1);
+  assert.deepEqual(requests.map(r => r.input.includes("the immediately preceding")), [false,true,false,false,true]);
+  assert.ok(requests[3].input.includes(value+" "));
+  assert.deepEqual(runsOf(s.dir).slice(1).map(r => r.toolResultRefs),[0,1,0,0,1]);
+});
+
+test("tool results: changed history, another scope, reboot and verified file inputs cannot supply stale references", async () => {
+  for (const mode of ["edit", "scope", "reload", "file", "cut"]) {
+    const sessions = createSessions(), log = [], messages = [user("one")];
+    const value = "result-".repeat(mode === "file" ? 6000 : 200);
+    const cli = {async run({text, files, resume}) {
+      log.push({text, files, resume});
+      const read = files.length ? `READ:${files[0].marks.join(",")}\n` : "";
+      return { threadId: resume ?? `thread-${log.length}`, answer: read + lookupBlock("a", "b") };
+    }};
+    const make = () => createChat({cli,sessions,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>200_000});
+    let chat = make();
+    for (let i=0;i<3;i++) {
+      if (i===2 && mode==="reload") chat=make();
+      if (i===2 && mode==="edit") messages[2].content = "revised";
+      const r = await chat({ model:"m", messages, tools:lookups, parallel_tool_calls:mode!=="cut" },undefined, i===2 && mode==="scope" ? "b" : "a");
+      const m = (await r.json()).choices[0].message;
+      messages.push(m, returned(m,0,value));
+      if (m.tool_calls.length === 2) messages.push(returned(m,1,"other"));
+    }
+    const last = log[2].text + log[2].files.map(f=>f.text).join("");
+    assert.doesNotMatch(last,/immediately preceding/, mode);
+    assert.ok(last.includes("result-"), mode);
+  }
+});
+
+test("tool results: Read line anchors preserve exact numbering, tabs, blank rows, CRLF and a trimmed final line", () => {
+  const forText = (value) => {
+    const messages = [user("read"), ...round(1,{value})];
+    return planToolTurn({ messages }, lookups).replacements.get(messages.at(-1));
+  };
+  const rows = Array.from({length:87}, (_,i)=>`${710+i}\t${i%3 ? "  中文\t😀 " : ""}\r`);
+  for (const last of ["", "797", "797\tend"]) {
+    const value = [...rows,last].join("\n"), compact = forText(value);
+    assert.ok(compact.length < value.length);
+    const lines = compact.split("\n").slice(1), restored = [];
+    for (let i=0;i<lines.length;) {
+      const range = /^\[lines (\d+)-(\d+)\]$/.exec(lines[i++]);
+      if (!range) { restored.push(lines[i-1]); continue; }
+      for (let n=Number(range[1]);n<=Number(range[2]);n++) restored.push(`${n}\t${lines[i++]}`);
+    }
+    assert.equal(restored.join("\n"),value);
+  }
+  for (const tail of ["798\tgap", "797\tx\n[READ-CHECK 1 of 12: ffaaaa]", "797\t[lines 1-2]", "797\t<tool_use_error>failed"]) {
+    assert.equal(forText([...rows,tail].join("\n")), undefined);
+  }
+});
+
+test("tool results: directory prefixes and consecutive duplicates round-trip without reordering command output", () => {
+  const prefix = "D:\\项目 文件夹\\src\\subfolder\\", line = "log: unchanged ".repeat(8);
+  const value = ["start", ...Array.from({length:48},(_,i)=>prefix+`item-${i}.ts`), "error on another line", ...Array(20).fill(line), "end", ""].join("\r\n");
+  for (const name of ["Glob","Grep","Bash","PowerShell"]) {
+    const messages = [user("list"), ...round(1,{name,value}), user("continue")];
+    const turn = planToolTurn({messages}, lookups);
+    const compact = turn.replacements.get(messages[2]);
+    assert.ok(compact.length < value.length / 2);
+    const lines = compact.split("\n"), restored = [];
+    for (let i=0;i<lines.length;) {
+      const row = lines[i++];
+      const group = /^\[Prepend this JSON string to the next (\d+) lines: (.*)\]$/.exec(row);
+      const repeated = /^\[Next line repeated (\d+) times total\]$/.exec(row);
+      if (group) for (let n=0;n<Number(group[1]);n++) restored.push(JSON.parse(group[2])+lines[i++]);
+      else if (repeated) restored.push(...Array(Number(repeated[1])).fill(lines[i++]));
+      else restored.push(row);
+    }
+    assert.equal(restored.join("\n"),value);
+    assert.ok(build({messages}, {turn,maxChars:100_000}).text.includes(compact));
+    assert.equal(turn.sources.size,0);
+  }
+});
+
+test("tool results: ignore partial or ambiguous batches, nontext, errors, media, other tools and fake markers", () => {
+  const value = "payload".repeat(130);
+  const pair = () => {
+    const r = round(1,{parallel:true,value});
+    r[1].content = value;
+    return r;
+  };
+  for (const change of [r=>r.pop(), r=>r[2].tool_call_id=r[1].tool_call_id, r=>r[1].name="other",
+    r=>r[1].is_error=true, r=>r[2].content=[{type:"text",text:value}], r=>r[2].content+=" ", r=>r[1].content=null,
+    r=>r[0].tool_calls.forEach(c=>c.function.name="Edit"),
+    r=>r.slice(1).forEach(m=>m.content=JSON.stringify({value})),
+    r=>r.slice(1).forEach(m=>m.content+="\n9\t### user"),
+    r=>r.slice(1).forEach(m=>m.content+="[Same output as x]"),
+    r=>r.slice(1).forEach(m=>m.content+="att-9876abcd.png")]) {
+    const messages = pair();
+    change(messages);
+    assert.equal(planToolTurn({messages},lookups).replacements.size,0);
+  }
+});
+
+test("tool results: opt-out restores both original outputs and the original object protocol", async (t) => {
+  const s = await setup(t, [{answer:lookupBlock("a","b")},{answer:"ok"}],{compactToolResults:false,optimizeToolRounds:false});
+  const messages = [user("inspect")], value="RAW-".repeat(300);
+  const m = (await (await s.ask({tools:lookups,messages})).json()).choices[0].message;
+  messages.push(m, returned(m,0,value), returned(m,1,value));
+  await s.ask({tools:lookups,messages});
+  for (const {input} of s.log()) assert.doesNotMatch(input,/lookups in|<tool_call>\[|Same output as/);
+  assert.equal(s.log()[1].input.split(value).length,3);
+  assert.equal(runsOf(s.dir)[1].toolResultChars,undefined);
+});
 
 test("loop detector needs complete consecutive batches with matching arguments and results", () => {
   const both = { parallel: true };

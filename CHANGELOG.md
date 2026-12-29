@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.1
+
+- 取消插件默认的两个并发名额限制，同时移除向 Magpie 声明的每账号上限。`maxConcurrent` 省略或设为 `0` 时不限并发，仍可手动指定正整数。保留按账号核验积分、限流冷却和取消请求的行为。
+- Remove the default two-turn cap and the per-account cap advertised to Magpie. Omit `maxConcurrent` or set it to `0` for unlimited concurrency. Explicit positive limits, opt-in credit checks, rate-limit cooldowns and cancellation still work.
+
+## 0.10.0
+
+- 可选查询工具默认引导模型合并独立请求、按范围读取、利用已有结果；保持串行、强制调用、整批校验和权限限制。可设 `optimizeToolRounds: false` 关闭。
+- 默认在 CLI 提示中简写连续行号、相邻重复行和路径前缀。实际返回的相同长文本可引用同批或同线程上批结果。原始消息仍用于历史校验、循环保护和输入上限。可设 `compactToolResults: false` 关闭。
+- 诊断日志增加查询次数、批次数、结果长度、节省字符数和引用次数。补充官方 `exec` 和 `--resume` 的进程与会话边界。
+- Encourage independent lookup calls in one validated array, focused reads and reuse of available evidence. Keep client permissions and serial or mandatory choices.
+- Compact numbered reads, repeated rows, path prefixes and identical result text in CLI prompts. Keep the original history for matching, loop detection and size checks. Both optimizations can be disabled independently.
+- Add lookup and compaction counters to diagnostics and document the CLI's single-prompt process model.
+
 ## 0.9.2
 
 - `xhigh` 和 `max` 等待首段回答不再限时。新建和续接时均省略 CLI 的 `--timeout`，收到第一段非空回答后才开始计算运行时间和无进展时间。保留等待提示、手动中止和其他推理强度的超时保护。
