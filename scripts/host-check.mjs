@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,9 +41,17 @@ if (args[0] === "login") {
   ...(id === "a" ? [] : [{ model: "only-" + id, efforts: [] }])] });
 else if (args[0] === "account") emit({ signed_in: id !== "c" || fs.existsSync(path.join(home, "approved")), email: id + "@example.invalid" });
 else if (args[1] === "usage") emit({ balance: { credits: 0 }, included: { kind: "weekly", percent_used: { a: 10, b: 65, c: 85 }[id] } });
+else if (args[1] === "session" && args[2] === "show" && args[3] === "thread-a")
+  emit({ id:"thread-a", status:"completed", incognito:true, model:"fixture", effort:"high" });
 else if (args[1] === "exec") {
   const input = fs.readFileSync(0, "utf8"), next = args.includes("--resume");
-  if (next && (!input.includes("READ_OK") || !input.includes("[Read: consecutive") || !input.includes("1 lookup in 1 batch"))) process.exit(2);
+  const moved = next && input.includes("MOVE_IN_PROJECT");
+  const reopened = next && input.includes("DESKTOP_FOLLOW_UP");
+  const compact = next && input.includes("Your task is to create a detailed summary of the conversation so far");
+  if (compact && (!moved || !input.includes("replace_all") || args.includes("--attach"))) process.exit(3);
+  if (reopened && input.includes("READ_OK")) process.exit(3);
+  if (moved && (!input.includes("READ_OK") || input.includes("original work"))) process.exit(3);
+  if (next && !moved && !reopened && (!input.includes("READ_OK") || !input.includes("[Read: consecutive") || !input.includes("1 lookup in 1 batch"))) process.exit(2);
   if (!input.includes("<tool_call>[")) process.exit(9);
   if (input.includes("host-private-session")) process.exit(4);
   if (next && args[args.indexOf("--resume") + 1] !== "thread-" + id) process.exit(7);
@@ -53,13 +62,16 @@ else if (args[1] === "exec") {
   const file_path = ${JSON.stringify(file)};
   const chosen = next ? "" : args[args.indexOf("--model") + 1];
   const markdown = ["accelerated", "burst"].includes(chosen) ? chosen + ":" + args[args.indexOf("--effort") + 1]
-    : id !== "a" ? "profile-" + id : next ? "已完成" : input.includes("READ_OK") ? "独立会话" : block({ file_path, offset: "1" }, { offset: 1, file_path });
+    : id !== "a" ? "profile-" + id : compact ? "native result" : moved ? "moved" : reopened ? "continued" : next ? "已完成"
+    : input.includes("READ_OK") ? "独立会话" : input.includes("EDIT_TEST")
+      ? "<tool_call>" + JSON.stringify({name:"Edit",arguments:{file_path,old_string:"x",new_string:"y"}}) + "</tool_call>"
+      : block({ file_path, offset: "1" }, { offset: 1, file_path });
   emit({ type: "item.updated", item: { id: "a", kind: "answer_markdown", markdown: markdown.slice(0, 7) } });
   emit({ type: "item.completed", item: { id: "a", kind: "answer_markdown", markdown } });
   emit({ type: "turn.completed" });
 } else process.exit(3);`);
 
-const env = { ...process.env, XDG_CACHE_HOME: dir, XDG_CONFIG_HOME: dir, PPLX_HOME: dir, DO_NOT_TRACK: "1" };
+const env = { ...process.env, XDG_CACHE_HOME: dir, XDG_CONFIG_HOME: dir, LOCALAPPDATA: dir, PPLX_HOME: dir, DO_NOT_TRACK: "1" };
 for (const k of Object.keys(env)) if (/_proxy$/i.test(k)) delete env[k];
 const child = spawn(path.resolve(bun), [path.resolve(host)], { cwd: dir, env, windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
 const exit = once(child, "close"), timer = setTimeout(() => child.kill(), 30_000);
@@ -124,9 +136,9 @@ try {
   const messages = [{ role: "user", content: "读取文件" }];
   const tools = [{ type: "function", function: { name: "Read", parameters: { type: "object", additionalProperties: false,
     required: ["file_path", "offset"], properties: { file_path: { type: "string" }, offset: { type: "integer" } } } } }];
-  const ask = (stream, session = "host-private-session-1", expected, account = a, extra = {}) => rpc("fetch", { provider, model, account, session, npm: "@ai-sdk/openai-compatible",
+  const ask = (stream, session = "host-private-session-1", expected, account = a, extra = {}, headers = {}) => rpc("fetch", { provider, model, account, session, npm: "@ai-sdk/openai-compatible",
     method: "POST", url: "https://perplexity-cli.invalid/v1/chat/completions",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
     body: Buffer.from(JSON.stringify({ model, messages, tools, stream, ...extra })).toString("base64") }, expected);
   const first = await ask(true);
   assert.ok(first.includes("[DONE]") && !first.includes("<tool_"));
@@ -169,6 +181,72 @@ try {
   assert.equal(log[5].delivery, "tool_loop");
   assert.deepEqual(log.slice(6, 9).map((r) => r.serviceTier), ["priority", "priority", "ultrafast"]);
   assert.equal(log[9].attempt, 0);
+  if (process.platform === "win32") {
+    const parent = randomUUID(), child = randomUUID(), sessionId = `local_${randomUUID()}`;
+    const root = path.join(dir, "Claude-3p", "claude-code-sessions", randomUUID(), randomUUID());
+    fs.mkdirSync(root, { recursive:true });
+    const transcript = [{role:"user",content:"Desktop test"}];
+    async function desktop(session, headers) {
+      const response = await ask(false, session, 200, a, {messages:transcript, reasoning_effort:"high"},
+        {"x-magpie-session":session, "x-magpie-work-dir":encodeURIComponent(dir), "x-magpie-caller-agent":"claude", ...headers});
+      return JSON.parse(response).choices[0].message;
+    }
+    const m = await desktop(parent);
+    transcript.push(m,{...result, tool_call_id:m.tool_calls[0].id});
+    const done = await desktop(parent);
+    assert.equal(done.content,"已完成");
+    transcript.push(done, {role:"user",content:"DESKTOP_FOLLOW_UP"});
+    fs.writeFileSync(path.join(root,`${sessionId}.json`), JSON.stringify({
+      sessionId, recordKind:"ccd", isArchived:false, cliSessionId:child, cwd:dir, priorCliSessionIds:[parent],
+      rewindEdges:[{parent,child,cwd:dir,at:Date.now(),forkPoint:randomUUID()}],
+    }));
+    for (const headers of [{"x-magpie-subagent":"worker"}, {"x-magpie-parent-subagent":"parent"},
+      {"x-magpie-caller-via":"remote"}, {"x-magpie-caller-agent":"other"}, {"x-magpie-work-dir":"D:/elsewhere"}]) {
+      assert.equal((await desktop(child,headers)).content,"独立会话");
+    }
+    assert.equal((await desktop(child)).content, "continued");
+    const runs = fs.readFileSync(options.runLog,"utf8");
+    assert.ok(!runs.includes(parent) && !runs.includes(child) && !runs.includes(sessionId));
+    assert.equal(JSON.parse(runs.trim().split("\n").at(-1)).resumeCheck, "desktop");
+    const lead = randomUUID(), local = `local_${randomUUID()}`, folder = path.join(dir,"MOVE_IN_PROJECT");
+    const createdAt = Date.now();
+    transcript.splice(0,transcript.length,{role:"system",content:` - Primary working directory: ${dir}`},{role:"user",content:"original work"});
+    const batch = await desktop(lead);
+    transcript.push(batch,{...result,tool_call_id:batch.tool_calls[0].id},
+      {role:"system",content:`Environment changed:\n - Primary working directory: ${folder} (was ${dir})`});
+    fs.writeFileSync(path.join(root,`${local}.json`),JSON.stringify({
+      recordKind:"ccd",isArchived:false,cliSessionId:lead,lastAssistantCliSessionId:lead,sessionId:local,createdAt,
+      cwd:dir,originCwd:dir,folderPlace:{cwd:dir,realPath:dir},gitAnchorsFolderRealpath:dir,shellFolders:[folder],
+    }));
+    const change = {"x-magpie-work-dir":encodeURIComponent(folder)};
+    assert.equal((await desktop(randomUUID(),change)).content,"独立会话");
+    assert.equal((await desktop(lead,change)).content,"moved");
+    const moved = fs.readFileSync(options.runLog,"utf8");
+    assert.ok(!moved.includes(lead) && !moved.includes("MOVE_IN_PROJECT") && !moved.includes(local));
+    assert.equal(JSON.parse(moved.trim().split("\n").at(-1)).resumeCheck,"desktop_dir");
+    const source=randomUUID(), fork=randomUUID(), hostId=`local_${randomUUID()}`;
+    const firstFolder=path.join(dir,"earlier"), start=Date.now();
+    const reminder=(from,to)=>`<system-reminder>\n# Environment update\n - Primary working directory: ${to} (was ${from})\n</system-reminder>`;
+    tools.push({type:"function",function:{name:"Edit",parameters:{type:"object",properties:{replace_all:{type:"boolean",default:false}}}}});
+    transcript.splice(0,transcript.length,{role:"system",content:` - Primary working directory: ${dir}`},
+      {role:"user",content:`original work EDIT_TEST\n\n${reminder(dir,firstFolder)}`});
+    const edit=await desktop(source,{"x-magpie-work-dir":encodeURIComponent(firstFolder)});
+    const echo=edit.tool_calls[0].function;
+    assert.equal(echo.name,"Edit");
+    assert.ok(!Object.hasOwn(JSON.parse(echo.arguments),"replace_all"));
+    echo.arguments=JSON.stringify({...JSON.parse(echo.arguments),replace_all:false});
+    transcript.push(edit,{role:"tool",content:"READ_OK",tool_call_id:edit.tool_calls[0].id},
+      {role:"user",content:reminder(firstFolder,folder)+"\n\nYour task is to create a detailed summary of the conversation so far."});
+    fs.writeFileSync(path.join(root,`${hostId}.json`),JSON.stringify({
+      recordKind:"ccd",isArchived:false,cliSessionId:fork,lastAssistantCliSessionId:fork,sessionId:hostId,createdAt:start,
+      cwd:dir,originCwd:dir,folderPlace:{cwd:dir,realPath:dir},gitAnchorsFolderRealpath:dir,shellFolders:[folder,firstFolder],
+      priorCliSessionIds:[source],rewindEdges:[{parent:source,child:fork,cwd:dir,at:Date.now(),forkPoint:randomUUID()}],
+    }));
+    assert.equal((await desktop(fork,change)).content,"native result");
+    const last=JSON.parse(fs.readFileSync(options.runLog,"utf8").trim().split("\n").at(-1));
+    assert.ok(last.resumed && last.resumeCheck==="desktop_dir" && last.files===0);
+    console.log("Desktop: verified ID change, shell move and both together with Claude's Edit defaults and compact prompt. Isolated remote callers, projects and subagents.");
+  }
   console.log("Magpie host: three fixture accounts, per-account models and quota, Fast, Ultrafast, effort deadlines, A-B-C-A dispatch, batched calls, result compaction, resume, loop guard and timing passed.");
 } finally {
   child.stdin.end();

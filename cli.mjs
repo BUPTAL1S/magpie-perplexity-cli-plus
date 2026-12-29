@@ -79,6 +79,13 @@ const settled = (s) => s.slice(0, -2000) + s.slice(-2000).replace(/(\[[^\]\n]{0,
 const closing = () => new CliError("插件正在关闭。", "shutting_down", 503);
 const disconnected = () => new CliError("客户端已断开。", "client_closed", 499);
 const validThread = (id) => typeof id === "string" && /^[a-z0-9][\w.-]*$/i.test(id) && id !== "last";
+// The CLI uses exit 2 for expired incognito sessions *and* bad arguments.
+// A generic rejection alone must not trigger a full-history upload. Inspect
+// the read-only lookup locally, without passing its text to the log or caller.
+function missingSession(reason, message) {
+  if (!["invalid_request", "invalid_arguments"].includes(reason) || typeof message !== "string") return false;
+  return /\bunknown session(?=[:.!]|$)|\b(?:session|thread)(?: ['"`]?[0-9a-f-]{32,36}['"`]?)? (?:not found|does not exist|(?:has |is )?expired|was deleted)\b|(?:会话|會話)\s*(?:已过期|已過期|不存在|已删除|已刪除)/i.test(message);
+}
 
 // These efforts can be silent indefinitely. Neither a session ID nor a
 // processing step is an answer, including on a resumed thread.
@@ -285,6 +292,8 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
       const reason = value?.code ?? value?.error?.code;
       if (!stopping) {
         limits.observe(reason, value);
+        if (code === 2 && args[0] === "computer" && args[1] === "session" && args[2] === "show"
+          && missingSession(reason, value?.error?.message ?? value?.error)) throw cliError("session_not_found");
         throw limits.blocked() ?? cliError(reason);
       }
       throw cliError(reason);
@@ -342,8 +351,29 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
     throw new CliError("上一轮尚未确认停止。请稍后在当前对话继续，本次未发送。", "stop_unconfirmed", 400);
   }
 
-  // → { answer, threadId, unread }. onText gets the answer as it grows.
-  async function run({ text, files = [], model, effort, resume, names = files.map((f) => f.name), signal, scope, beforeSend, onText, onPreview, onProgress, onStatus, log = {}, report = onRun }) {
+  // Older or explicitly reopened checkpoints need a read-only check before
+  // sending any prompt. Never turn an inconclusive lookup into a second send.
+  async function resumable(thread, model, effort, signal) {
+    if (!validThread(thread)) return false;
+    if (checkIdentity) await checkIdentity(signal);
+    let state;
+    try { state = await json(["computer", "session", "show", thread], 12_000, false, signal); }
+    catch (e) {
+      if (["session_expired", "session_not_found", "thread_not_found"].includes(e.code)) return false;
+      throw e;
+    }
+    if (state?.id === thread) {
+      if (state.archived || ["expired", "failed", "cancelled", "canceled"].includes(state.status)) return false;
+      if (state.status === "completed" && typeof state.incognito === "boolean" && typeof state.model === "string"
+        && state.model && (!effort || typeof state.effort === "string" && state.effort)) {
+        return state.incognito === true && state.model === model && (!effort || state.effort === effort);
+      }
+    }
+    throw new CliError("无法确认原云端会话已完成，本次未发送。请稍后在原对话继续。", "resume_unconfirmed", 400);
+  }
+
+  // → { answer, threadId, reads, searched }. onText gets the answer as it grows.
+  async function run({ text, files = [], model, effort, resume, names = files.map((f) => f.name), signal, scope, beforeSend, onText, onPreview, onProgress, onStatus, onRead, log = {}, report = onRun }) {
     const refused = blocked();
     if (refused) throw refused;
     const queued = Date.now();
@@ -353,6 +383,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
     let dir, child, threadId, timer, idle, onAbort, linger, cut = false, finish;
     let ended, failure;
     let execMs, sessionMs, firstStepMs, turnEndMs, drainMs, idleMs, lastProgress, maxGapMs = 0;
+    let reads = 0, readFailures = 0, searched = false;
     const markGap = () => {
       const now = performance.now();
       if (lastProgress != null) maxGapMs = Math.max(maxGapMs, Math.round(now - lastProgress));
@@ -432,8 +463,8 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
       if (!deferTimeout) armDeadline();
       child.stdin.end(text);
       const answers = new Map(), assets = [];
-      let failCode, started = false, reads = 0, searched = false, assetBytes = 0;
-      const seenSteps = new Set(), notes = new Map();
+      let failCode, started = false, assetBytes = 0;
+      const seenSteps = new Set(), notes = new Map(), finishedReads = new Set();
       // The turn is over but the CLI stays: give saved files time to arrive, then go on without it.
       const wait = () => { clearTimeout(linger); linger = setTimeout(() => { cut = true; child.kill("SIGKILL"); }, lingerMs); };
       child.lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -485,7 +516,11 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
           onProgress = undefined;
         }
         if (e.type === "item.completed" && item?.kind === "step") {
-          if (item.tool_name === "read" && item.status === "completed") reads++;
+          if (item.tool_name === "read" && !finishedReads.has(item.id)) {
+            if (item.id != null) finishedReads.add(item.id);
+            if (item.status === "completed") { reads++; onRead?.(reads); }
+            else if (item.status === "failed" || item.status === "error") readFailures++;
+          }
           if (item.tool_name === "grep") searched = true;
         }
         if (item?.kind === "answer_markdown") {
@@ -596,7 +631,8 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
       else queue.release(limits);
       report({ at: new Date().toISOString(), model, resumed: Boolean(resume), files: files.length, queueMs: began - queued, accountCheckMs,
         execMs, sessionMs, firstStepMs, firstMs, turnEndMs, drainMs, maxGapMs, idleMs,
-        ms: Date.now() - began, outcome, remoteStop, ...(stoppedBy ? { stoppedBy } : {}), ...log });
+        ms: Date.now() - began, outcome, remoteStop, ...(stoppedBy ? { stoppedBy } : {}),
+        ...(log.contextPages ? { reads, readFailures, searched } : {}), ...log });
       // a folder that can't be deleted is no reason to lose the answer; it is tried again at exit
       if (dir) try { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: windows ? 3 : 0, retryDelay: 50 }); dirs.delete(dir); } catch { /* later */ }
       finish?.();
@@ -626,7 +662,7 @@ export function createCli({ bin, binArgs = [], home, maxConcurrent, queueMs, max
   if (!exits.size) process.once("exit", onProcessExit);
   exits.add(onExit);
   return {
-    json, login, run, cancelled, blocked, signedIn: limits.signedIn,
+    json, login, run, cancelled, resumable, blocked, signedIn: limits.signedIn,
     get running() { return children.size; },
     async dispose() {
       closed = true;

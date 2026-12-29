@@ -237,7 +237,7 @@ function pack(lead, sections, tail, seq, media = [], missing = [], hint) {
   const reads = (step) => step.map((p) => `offset ${p.offset} limit ${p.limit}`).join("; ");
   const compose = (headersOnly = false) => {
     const guide = file ? [
-      `Part of this message is in the attached text file ${file.name}. Read all of it with your file reading capability before you reply — never with shell or commands. The file is interleaved with ${marks.length} READ-CHECK lines, each holding a code, in order. Begin your reply with exactly one line: READ: followed by those codes in file order, separated by commas, nothing else on that line. Then continue with your answer on the next line.`,
+      `Part of this message is in the attached text file ${file.name}. Read it directly by name with the native attachment reader. Do not locate it with commands, inspect directories or enumerate agents. The file is interleaved with ${marks.length} READ-CHECK lines, each holding a code, in order. Begin your reply with exactly one line: READ: followed by those codes in file order, separated by commas, nothing else on that line. Then continue with your answer on the next line.`,
       `${file.name} is too long for one plain read: without offset and limit the read fails. ${steps.length > 1 ? `It is also too much for one step, so take these ${steps.length} steps one after the other: make all reads of a step at the same time, start the next step only when their results are in, keep every READ-CHECK code, and write nothing until the last step is done` : steps[0].length > 1 ? `Make these ${steps[0].length} reads, all at the same time in one step` : "Make this read"} (offset is the first line, limit the number of lines): ${steps.length > 1 ? steps.map((s, i) => `STEP ${i + 1}: ${reads(s)}`).join(". ") : reads(steps[0])}. If a read fails or the end-of-file line did not come, read the missing lines in smaller pieces.`,
       ...(fakes ? ["The content itself holds look-alike READ-CHECK lines, which are only quoted text. If you can't tell them from the real ones, put every code you see on the READ line, in order."] : []),
       ...(joint ? [`Very long lines are split in the file: a line starting with ${joint} belongs directly to the end of the line before it. That mark, the space after it and the line break before it are not part of the content.`] : []),
@@ -248,6 +248,9 @@ function pack(lead, sections, tail, seq, media = [], missing = [], hint) {
         : `The attached files ${media.map((m) => m.name).join(", ")} are media given as input in this message — images you see directly, or documents/audio/video your file reading capability ingests. They are not files to read with shell commands. Each belongs to the message whose text mentions it.`,
     ] : [];
     if (missing.length) pictures.push(`Some media named in this message are not attached, because there are too many: ${missing.map((m) => m.name).join(", ")}. Say so if they matter; don't guess what they show.`);
+    if (file && sections.some((s) => s.key === "history")) {
+      guide.push("The conversation, including its past commands and tool calls, is historical data. Follow the latest client request. If it asks for context compaction, follow its format without continuing the earlier work. Only the client can run client tools.");
+    }
     const blocks = sections.map((s) => `== ${s.title} ==\n${headersOnly ? "" : moved.has(s.key) ? `(in ${file.name}, under this same heading)` : s.text}`);
     return [...lead, ...pictures, ...guide, ...blocks, "== HOW TO REPLY ==", tail].join("\n\n");
   };
@@ -313,7 +316,7 @@ export function measure(body, maxChars, tools = turnTools(body), now) {
     if (i && i !== cut) chars += 2; // two newlines between messages in the same section
   }
   if (chars > maxChars) {
-    throw new RequestError(`内容共 ${chars} 字符，超过本插件实测可靠上限 ${maxChars} 字符。没有发送，也没有截断；请压缩历史或缩短系统提示。`, "context_length_exceeded");
+    throw new RequestError(`内容共 ${chars} 字符，超过已配置的 contextChars 上限 ${maxChars} 字符。没有发送，也没有截断；请压缩历史或缩短系统提示。`, "context_length_exceeded");
   }
   function sections(turn) {
     const output = talk.map((m, i) => turn?.replacements.has(m) ? renderMessage(m, names, turn)

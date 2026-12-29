@@ -8,6 +8,7 @@ import { CliError, createCli, createQueue, requestLimits } from "./cli.mjs";
 import { cacheDir, resolveBin } from "./platform.mjs";
 import { checkAccount, createSignIns, emailOf, identity, ours, profilePath } from "./profiles.mjs";
 import { createSessions } from "./sessions.mjs";
+import { desktopLookup } from "./desktop.mjs";
 import { readCatalog, standardModels } from "./speeds.mjs";
 
 const ID = "perplexity-cli", NAME = "Perplexity CLI Plus (unofficial)", BASE = "https://perplexity-cli.invalid", SDK = "@ai-sdk/openai-compatible";
@@ -16,8 +17,9 @@ const SESSION_HEADER = "x-perplexity-cli-session";
 const digest = (s) => createHash("sha256").update(s).digest("hex");
 const integer = (value, fallback, min, max) => Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
 
-// Magpie calls every exported function as a plugin. Keep helpers private.
-const DEFAULT_CHARS = 2_000_000;
+// Magpie needs a finite planning estimate. This is independent of an
+// optional local character limit, including on incremental turns.
+const DEFAULT_CONTEXT = 1_000_000;
 
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
 
@@ -26,8 +28,7 @@ function entry(m, maxChars) {
     id: m.id, providerID: ID, name: m.name, description: `${m.description} (Perplexity CLI, cloud)`,
     api: { id: m.id, url: `${BASE}/v1`, npm: SDK }, status: "active", headers: {}, options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    // two characters a token, for clients' planning; the real check counts characters
-    limit: { context: Math.floor(maxChars / 2), output: 32_000 },
+    limit: { context: Number.isFinite(maxChars) ? Math.max(1, Math.floor(maxChars / 2)) : DEFAULT_CONTEXT, output: 32_000 },
     reasoning: m.efforts.length > 0, attachment: true, tool_call: true, modalities: { input: ["text", "image", "audio", "video", "file"], output: ["text"] },
     variants: Object.fromEntries(m.efforts.map((e) => [e, {}])),
     fast: Boolean(m.targets?.priority), serviceTiers: Object.keys(m.targets ?? {}),
@@ -86,9 +87,10 @@ function catalog(cli, checkIdentity, cacheFile, showSpeedModels) {
 
 export default async function PerplexityCliPlugin(input = {}, options = {}) {
   const own = { ...input?.magpie?.options, ...options };
-  const maxCharsOf = () => own.contextChars ?? DEFAULT_CHARS;
+  const maxCharsOf = () => integer(own.contextChars, Infinity, 1, Number.MAX_SAFE_INTEGER);
   const cacheFile = own.modelCache ?? path.join(cacheDir, "models.json");
   const sessionStore = own.sessionStore ?? path.join(cacheDir, "sessions.store");
+  const sessionHours = integer(own.sessionHours, 24, 1, 24);
   const mediaCache = createMediaCache(integer(own.mediaCacheMB, 32, 0, 256) * 1024 * 1024);
   const loopLimit = own.loopLimit === 0 ? 0 : integer(own.loopLimit, 4, 3, 100);
   const loopTools = Array.isArray(own.loopTools) && own.loopTools.every((n) => typeof n === "string") ? own.loopTools : undefined;
@@ -134,16 +136,16 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
       stopOnCredits: own.stopOnCredits === true, chargeCheckMs: own.chargeCheckMs });
     const models = catalog(cli, checkIdentity, cacheFile && `${cacheFile}.${key}`, own.showSpeedModels === true);
     const state = { email, home, cli, models, checkIdentity,
-      chat(body, signal, scope, identified) {
+      chat(body, signal, scope, identified, lookup, claudeLead) {
         // Preserve the default profile's v0.6 store and scope keys. Extra profiles
         // get their own files, including with user-specified cache paths.
-        const sessions = extra ? createSessions({ storeFile: sessionStore && `${sessionStore}.${key}` })
-          : (defaultSessions ??= createSessions({ storeFile: sessionStore }));
+        const sessions = extra ? createSessions({ storeFile: sessionStore && `${sessionStore}.${key}`, sessionHours })
+          : (defaultSessions ??= createSessions({ storeFile: sessionStore, sessionHours }));
         state.chat = createChat({ cli, models, limitOf: maxCharsOf, blocked: cli.blocked, sessions,
           onRun, mediaCache, loopLimit, loopTools, recoverInterrupted: own.recoverInterrupted !== false,
           optimizeToolRounds: own.optimizeToolRounds !== false, compactToolResults: own.compactToolResults !== false,
           streamToolText: own.streamToolText !== false, progressMs: integer(own.progressMs, 15_000, 0, 2_147_483_647) });
-        return state.chat(body, signal, scope, identified);
+        return state.chat(body, signal, scope, identified, lookup, claudeLead);
       },
     };
     profiles.set(key, state);
@@ -206,12 +208,22 @@ export default async function PerplexityCliPlugin(input = {}, options = {}) {
             try { body = await req.json(); } catch { return fail(400, "The request is not valid JSON. / 请求不是有效的 JSON。", "invalid_request_error"); }
             // Magpie can give otherwise identical histories to independent projects and subagents.
             // Use its routing metadata locally only. Neither paths nor account names go to the CLI.
-            const scope = [auth.accountId, state.home,
-              ...["session", "work-dir", "subagent", "parent-subagent"].map((key) => req.headers.get(`x-magpie-${key}`))];
+            const [session, dir, sub, parent] = ["session", "work-dir", "subagent", "parent-subagent"]
+              .map((key) => req.headers.get(`x-magpie-${key}`));
             const origin = [req.headers.get(SESSION_HEADER), req.headers.get("x-magpie-caller-agent"), req.headers.get("x-magpie-caller-via")];
-            if (origin.some(Boolean)) scope.push(...origin);
-            const scopeId = scope.some(Boolean) ? digest(JSON.stringify(scope)) : "";
-            return state.chat(body, init?.signal ?? req.signal, scopeId, !!(origin[0] || req.headers.get("x-magpie-session")));
+            const scopeFor = (id, hook, folder = dir) => {
+              const scope = [auth.accountId, state.home, id, folder, sub, parent];
+              if (origin.some(Boolean)) scope.push(hook, origin[1], origin[2]);
+              return scope.some(Boolean) ? digest(JSON.stringify(scope)) : "";
+            };
+            // Only the local Claude lead, with matching native and hook IDs.
+            // Rebuild the entire previous route even if Desktop committed a
+            // new session ID during a move within the original Code project.
+            const claudeLead = !!session && !sub && !parent
+              && origin[1] === "claude" && !origin[2] && origin[0] === digest(session);
+            const lookup = own.resumeDesktop !== false && claudeLead
+              ? desktopLookup(session, dir, (id, folder) => scopeFor(id, digest(id), folder)) : undefined;
+            return state.chat(body, init?.signal ?? req.signal, scopeFor(session, origin[0]), !!(origin[0] || session), lookup, claudeLead);
           },
         };
       },

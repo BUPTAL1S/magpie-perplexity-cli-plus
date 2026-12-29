@@ -1,5 +1,5 @@
 // OpenAI chat completions on top of the CLI.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { build, buildNext, forcedTool, measure, RequestError, textOf, turnTools } from "./prompt.mjs";
 import { createSessions, shape } from "./sessions.mjs";
 import { planToolTurn } from "./results.mjs";
@@ -10,7 +10,7 @@ import { requestedTier, selectSpeed } from "./speeds.mjs";
 
 const FIX = {
   cloud: "CORRECTION: an earlier attempt was stopped because it used the remote sandbox's own tools. That output was thrown away. Run nothing yourself: no shell, no commands, no search, nothing. Reading attached files with your file reading capability is the only built-in action you may take, besides generating media the user asked for. For anything on the user's computer, write a <tool_call> block.",
-  read: "CORRECTION: an earlier attempt did not read the whole attached file: its READ-CHECK codes are missing or wrong. Read the file fully with your file reading capability and begin your reply with the READ: line exactly as instructed.",
+  read: (issue) => `CORRECTION: ${issue === "search_without_reads" ? "Searching for codes cannot replace reading every page." : issue === "missing_codes" ? "An earlier reply omitted or miscopied codes." : "The previous reply lacked a valid first READ: line."} Read all the specified ranges of this new file with the read tool, without searching. Copy every code from this file in order. Start with plain READ: and comma-separated codes only, no formatting or preamble. Put the answer on the next line.`,
   call: (why) => `CORRECTION: your last reply's tool request could not be used (${why}). Write the reply again; each request must be one valid <tool_call>{"name":"...","arguments":{...}}</tool_call> block using a listed tool and its schema. If you only meant to mention such a tag, write the bare tag in backticks, with nothing inside it and no example call.`,
   off: "CORRECTION: no client tools are available this turn. Reply in plain text, without any <tool_call> block.",
   none: "CORRECTION: this turn requires a client tool request, and your last reply had none. Reply with the <tool_call> block.",
@@ -114,17 +114,25 @@ const unfenced = (s) => s.trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/
 // A session that once had to give the codes may give them again on a later turn that didn't ask.
 const REPEATED = /^READ:\s*[0-9a-f]{6}(\s*,\s*[0-9a-f]{6}){11,}[ \t]*,?[ \t]*(\r?\n\s*|$)/i;
 // The sentinel echo line proves the whole attachment was read; it never reaches the client.
-function stripReadLine(answer, marks) {
-  if (!marks.length) return { text: answer.replace(REPEATED, ""), ok: true, missing: [] };
+function checkRead({ answer, reads = 0, searched }, { marks, pages }) {
+  if (!marks.length) return { text: answer.replace(REPEATED, "") };
   // A list on one line; it may break after a comma, but only if another code follows, so an answer that
   // opens with numbers or words stays whole. Other entries are look-alikes copied from the content.
   // Every text must fit it in one way only: with two ways per entry, a line that doesn't match takes forever.
   const m = /^READ:\s*([0-9a-f]{6}(?:[ \t]*,[ \t]*(?:[^\s,](?:[^,\r\n]{0,39}[^\s,])?|\r?\n\s*[0-9a-f]{6}(?=[ \t]*(?:,|\r?\n|$))))*)[ \t]*,?[ \t]*(?:\r?\n|$)/i.exec(answer);
-  if (!m) return { text: answer, ok: false, missing: marks };
+  if (!m) return { issue: /^[\s#*_`>]*READ\b/i.test(answer) ? "invalid_line" : "missing_line" };
   const got = new Set(m[1].split(",").map((s) => s.trim().toLowerCase()));
-  const missing = marks.filter((mark) => !got.has(mark));
-  return { text: answer.slice(m[0].length), ok: missing.length === 0, missing };
+  const missing = marks.filter((mark) => !got.has(mark)).length;
+  if (missing) return { issue: "missing_codes", missing };
+  // A search can print every code without the text around them.
+  if (searched && reads < pages) return { issue: "search_without_reads" };
+  return { text: answer.slice(m[0].length), missing: 0 };
 }
+
+const readIssues = {
+  missing_line: "回答开头没有 READ 校验行", invalid_line: "READ 校验行格式错误",
+  missing_codes: "校验码不全或不匹配", search_without_reads: "使用了搜索，完成的读取次数少于计划页数",
+};
 
 function jsonFormat(body) {
   const fmt = body.response_format;
@@ -147,9 +155,37 @@ function readJson(text, format) {
 }
 
 const disconnected = () => new CliError("客户端已断开。", "client_closed", 499);
+// Magpie's compact kind is a usage label, not a fetch header. Match only
+// Claude's dedicated final ask, including after joined environment reminders.
+// This affects retries alone. The prompt, tool protocol and reply are unchanged.
+const COMPACT_ASK = "Your task is to create a detailed summary of the conversation so far";
+const COMPACT_FAILURES = new Set(["cloud_tool_used", "device_execution_blocked", "context_not_read",
+  "stop_unconfirmed", "tool_call_unreadable", "tool_call_missing", "empty_answer"]);
+const COMPACT_RETRY_MS = 15_000;
+function compactRequest(body) {
+  const last = body.messages?.at(-1);
+  if (last?.role !== "user" || !body.messages.some((m) => m.role === "assistant")
+    || ![null, undefined, "auto", "none"].includes(body.tool_choice) || jsonFormat(body)) return false;
+  const parts = Array.isArray(last.content) ? last.content : [last.content];
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const text = typeof parts[i] === "string" ? parts[i] : parts[i]?.text;
+    if (typeof text !== "string" || !text.trim()) continue;
+    let lead = text.trimStart();
+    while (lead.startsWith("<system-reminder>")) {
+      const end = lead.indexOf("</system-reminder>");
+      if (end < 0) return false;
+      lead = lead.slice(end + "</system-reminder>".length).trimStart();
+    }
+    if (!lead) continue;
+    return lead.startsWith(COMPACT_ASK)
+      || (lead.startsWith("CRITICAL: Respond with TEXT ONLY") && lead.slice(0, 2048).includes(COMPACT_ASK));
+  }
+  return false;
+}
+
 const stages = {
   prepare: "准备模型和附件", queue: "等待插件空位", account: "核对账号",
-  stopping: "等待上一轮停止", halting: "正在停止本轮请求", checking: "核对中止的云端会话",
+  stopping: "等待上一轮停止", halting: "正在停止本轮请求", checking: "核对中止的云端会话", verifying: "核对原云端会话",
   recovered: "已续接，等待云端响应",
   starting: "启动云端会话", resuming: "续接云端会话", cloud: "等待云端响应",
   reading: "云端读取上下文", working: "云端处理中", answer: "接收并校验回答", finishing: "收取结果",
@@ -183,11 +219,14 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
   recoverInterrupted = true, progressMs = 15_000, streamToolText = true, optimizeToolRounds = true, compactToolResults = true } = {}) {
   const stopsInFlight = new Map();
   const verifyingThreads = new Set();
+  // Only failed compact requests are remembered. No in-flight lock and no
+  // persistent data. A different account, route, request or model is separate.
+  const compactFailures = new Map();
   // One successful, inline result batch per checkpoint. Never persist extra
   // text or allow a new thread, retry, edited history or recovery to refer back.
   const inlineResults = new WeakMap();
 
-  async function complete(body, signal, scope, onText, onProgress, trace, identified, status) {
+  async function complete(body, signal, scope, onText, onProgress, trace, identified, status, lookup, compact) {
     const stop = blocked();
     if (stop) throw stop;
     if (!body.messages?.length) throw new RequestError("messages 不能为空。");
@@ -233,42 +272,54 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       await stopsInFlight.get(slot);
       if (signal.aborted) throw disconnected();
     }
-    if (canRecover && verifyingThreads.has(slot)) {
-      throw new CliError("正在核实上一轮是否已停止，本次未重复发送。", "recovery_in_progress", 400);
+    const since = lookup && identified ? sessions.desktopSince(key, scope, now) : undefined;
+    const parent = since == null ? undefined : await lookup(since, now);
+    if (signal.aborted) throw disconnected();
+    if (verifyingThreads.has(slot)) {
+      throw new CliError("正在核实原云端会话，本次未重复发送。", "recovery_in_progress", 400);
     }
-    let prior = sessions.take(key, body, scope, now, canRecover);
-    if (prior.recovering) {
-      status?.("checking");
+    let prior = sessions.take(key, body, scope, now, canRecover, parent);
+    if (prior.recovering || prior.checkResume) {
+      const recovery = prior.recovering, source = `${prior.session.scope}\n${key}`;
+      status?.(recovery ? "checking" : "verifying");
       const checking = performance.now();
       verifyingThreads.add(slot);
+      verifyingThreads.add(source);
       try {
-        if (await cli.cancelled(prior.session.threadId, target, effort, signal)) {
+        const thread = prior.session.threadId;
+        const ok = recovery ? await cli.cancelled(thread, target, effort, signal)
+          : identified && await cli.resumable?.(thread, target, effort, signal);
+        if (signal.aborted) throw disconnected();
+        if (!ok) {
+          sessions.release(prior.session);
+          prior = { miss: recovery ? "not_cancelled" : "not_resumable" };
+        } else if (recovery) {
           prior.changes = [INTERRUPTED, prior.changes].filter(Boolean).join("\n\n");
           if (trace) trace.stats.recovered = true;
-        } else {
-          sessions.release(prior.session);
-          prior = { miss: "not_cancelled" };
-        }
+        } else if (trace) trace.stats.resumeCheck = prior.reopened ? (parent.move ? "desktop_dir" : "desktop") : "age";
       } catch (e) {
-        sessions.giveBack(prior.session, true);
+        sessions.giveBack(prior.session, recovery);
         throw e;
       } finally {
-        if (trace) trace.stats.recoveryMs = Math.round(performance.now() - checking);
+        if (trace) trace.stats[recovery ? "recoveryMs" : "resumeCheckMs"] = Math.round(performance.now() - checking);
         verifyingThreads.delete(slot);
+        verifyingThreads.delete(source);
       }
     }
 
     let fix = "", resume = prior.session?.threadId, names = prior.session?.names ?? [], fresh = prior.fresh, changes = prior.changes, resumed = Boolean(resume), result;
-    let visible = "";
+    let visible = "", retryRead;
     for (let attempt = 0; ; attempt++) {
       let ask, verifying, why, json, releaseStop, turn;
       try {
         if (signal.aborted) throw disconnected();
         const guidance = [warning, fix].filter(Boolean).join("\n\n");
-        if (!attempt) {
-          const previous = resume && !changes && !prior.how && !prior.recovering && prior.session.tools === now.tools
+        if (!attempt || !resume) {
+          const previous = resume && !changes && !prior.how && !prior.recovering && !prior.checkResume && prior.session.tools === now.tools
             ? inlineResults.get(prior.session) : undefined;
-          turn = planToolTurn(body, tools, { optimizeToolRounds, compactToolResults, previous, fresh });
+          // A correction on a new thread needs the whole history. Recompute
+          // self-contained compaction; never reuse a previous-batch reference.
+          turn = planToolTurn(body, tools, { optimizeToolRounds, compactToolResults, previous, fresh: resume ? fresh : msgs });
         }
         if (resume) {
           ask = buildNext(body, { fresh, changes, fix: guidance, tools, names: measured.names, seq: names.length, turn,
@@ -280,6 +331,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
           resumed = false;
         }
         verifying = ask.marks.length > 0;
+        const context = verifying ? { pages: ask.pages, reads: 0, retryRead } : undefined;
         const buffered = tools.length || verifying || format;
         const emit = (s) => {
           const text = showable(s, stops);
@@ -292,23 +344,25 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
           onText: !buffered && onText ? emit : undefined,
           onPreview: streamToolText && onText && tools.length && !need && !verifying && !format ? emit : undefined,
           onProgress: buffered ? onProgress : undefined,
+          onRead: context ? (count) => { context.reads = count; } : undefined,
           onStatus(stage, limit) {
-            status?.(stage === "cloud" && prior.recovering && !attempt ? "recovered" : stage, limit);
+            status?.(stage === "cloud" && prior.recovering && !attempt ? "recovered" : stage, limit, context);
             if (stage === "halting" && canRecover && resume && !attempt && !releaseStop) {
               stopsInFlight.set(slot, new Promise((resolve) => { releaseStop = resolve; }));
             }
           },
           report: trace?.report,
           log: trace ? { attempt: attempt + 1, chars: ask.text.length + ask.files.reduce((n, f) => n + (f.text?.length ?? f.buf?.length ?? 0), 0),
-            effort, miss: prior.miss, diff: prior.diff, changed: prior.changed, how: prior.how, shape: seen, ...turn?.stats } : undefined,
+            effort, miss: prior.miss, diff: prior.diff, changed: prior.changed, how: prior.how, shape: seen, ...turn?.stats,
+            ...(verifying ? { contextPages: ask.pages, readChecks: ask.marks.length, retryRead } : {}) } : undefined,
         });
       } catch (e) {
         if (!attempt && resume) {
           if (!e.sent) sessions.giveBack(prior.session, prior.recovering);
-          else if (canRecover && e.interrupted) sessions.interrupted(prior.session);
+          else if (canRecover && e.interrupted) sessions.interrupted(prior.session, scope);
         }
         // a device or an unknown failure is never tried again: the prompt may already have run
-        if (attempt || visible || e.code !== "cloud_tool_used") throw e;
+        if (compact || attempt || visible || e.code !== "cloud_tool_used") throw e;
         fix = FIX.cloud; resume = undefined;
         continue;
       } finally {
@@ -319,12 +373,15 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
         }
       }
       if (signal.aborted) throw disconnected();
-      const check = stripReadLine(result.answer, ask.marks ?? []);
-      // a search can print every code without the text around them, so then the pages must have been read as well
-      if (check.ok && verifying && result.searched && result.reads < ask.pages) { check.ok = false; check.missing = ask.marks; }
-      if (!check.ok) {
-        if (attempt) throw new CliError(`附件的读取校验没有通过（${check.missing.length} 个校验码缺失），重试后仍然如此，已拒绝这次回答。`, "context_not_read");
-        fix = FIX.read; resume = undefined;
+      const check = checkRead(result, ask);
+      if (verifying) trace?.checked(check);
+      if (check.issue) {
+        if (attempt || compact) {
+          const reason = check.missing ? `${check.missing}/${ask.marks.length} 个校验码缺失或不匹配` : readIssues[check.issue];
+          throw new CliError(`附件读取校验${attempt ? "重试仍" : ""}未通过：${reason}（计划 ${ask.pages} 页，完成 ${result.reads ?? 0} 次读取）。已拒绝本次回答。`, "context_not_read");
+        }
+        retryRead = check.issue;
+        fix = FIX.read(check.issue); resume = undefined;
         continue;
       }
       const verified = { ...result, answer: stopBeforeCalls(check.text, stops, tools) };
@@ -343,6 +400,7 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       }
       if (why || (need && !read.calls.length)) {
         if (visible) throw new CliError("已开始返回正文，后续工具请求无效，已停止自动重试。", "tool_call_unreadable");
+        if (compact) throw new CliError("压缩回复中的工具调用未通过校验。", "tool_call_unreadable");
         if (attempt) throw new CliError(why ? `模型的${why.startsWith("__") ? "JSON 输出" : "工具调用"}无法使用（${why.replace(/^__(json|schema):?/, "")}），重试后仍然如此。` : "模型没有按要求调用工具，重试后仍然如此。", why?.startsWith("__") ? "json_invalid" : why ? "tool_call_unreadable" : "tool_call_missing");
         fix = why === "__json" ? FIX.json : why?.startsWith("__schema:") ? FIX.schema(why.slice(9)) : why ? (tools.length ? FIX.call(why) : FIX.off) : FIX.none;
         resume = result.threadId; fresh = []; changes = "";
@@ -361,7 +419,9 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
       if (result.threadId) {
         // the definitions the session was really given
         const told = body.tool_choice !== "none" ? undefined : resumed ? prior.session.tools : [];
-        const saved = sessions.put(key, body, message, result.threadId, names, { now, tools: told, cut, scope });
+        const original = prior.session?.threadId === result.threadId ? prior.session : undefined;
+        const saved = sessions.put(key, body, message, result.threadId, names,
+          { now, tools: told, cut, scope, identified, bornAt: original?.bornAt ?? original?.at });
         if (saved && calls.length && !cut && !verifying && turn?.sources.size) inlineResults.set(saved, turn.sources);
       }
       let usage;
@@ -378,17 +438,37 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     status: e.status ?? 500, headers: e.retryAfter ? { "Retry-After": String(e.retryAfter) } : {},
   });
 
-  return async function handle(body, clientSignal, scope, identified = false) {
+  return async function handle(body, clientSignal, scope, identified = false, lookup, claudeLead = false) {
     if (!body || typeof body !== "object" || Array.isArray(body) || (body.messages != null && !(Array.isArray(body.messages) && body.messages.every((m) => m && typeof m === "object")))) {
       return Response.json(failure(new RequestError("请求必须是 JSON 对象，messages 必须是消息列表。")), { status: 400 });
     }
     const gone = new AbortController();
     const signal = clientSignal ? AbortSignal.any([clientSignal, gone.signal]) : gone.signal;
     const trace = onRun ? startTrace(onRun) : undefined;
+    async function run(onText, onProgress, status) {
+      const compact = claudeLead && identified && !!scope && compactRequest(body);
+      let key;
+      if (compact) {
+        key = createHash("sha256").update(scope).update("\0").update(JSON.stringify(body)).digest("hex");
+        const now = performance.now();
+        for (const [id, expiry] of compactFailures) if (expiry <= now) compactFailures.delete(id);
+        if (compactFailures.has(key)) {
+          throw new RequestError("同一压缩请求刚刚失败，15 秒内不重复提交。本次未发送到云端。", "compact_retry_blocked");
+        }
+      }
+      try {
+        return await complete(body, signal, scope, onText, onProgress, trace, identified, status, lookup, compact);
+      } catch (e) {
+        if (!compact || !COMPACT_FAILURES.has(e.code)) throw e;
+        compactFailures.set(key, performance.now() + COMPACT_RETRY_MS);
+        if (compactFailures.size > 64) compactFailures.delete(compactFailures.keys().next().value);
+        throw new RequestError(`${e.message} 为避免重复消耗额度，插件没有自动重发压缩请求。`, e.code);
+      }
+    }
     const created = Math.floor(Date.now() / 1000);
     if (!body.stream) {
       try {
-        const r = await complete(body, signal, scope, undefined, undefined, trace, identified);
+        const r = await run();
         const response = Response.json({ id: r.id, object: "chat.completion", created, model: r.model, choices: [{ index: 0, message: r.message, finish_reason: r.finish }], usage: r.usage });
         trace?.finish(r.message);
         return response;
@@ -404,8 +484,8 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     const chunk = (delta, finish = null, extra = {}) => put(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`);
     const begin = () => { if (opened) return; opened = true; chunk({ role: "assistant", content: "" }); open(new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" } })); };
     const started = performance.now();
-    let stage = "prepare", updated = started, limitMs, lastStage, lastNotice;
-    const status = (value, limit) => { stage = value; updated = performance.now(); limitMs = limit; };
+    let stage = "prepare", updated = started, limitMs, lastStage, lastNotice, context;
+    const status = (value, limit, info) => { stage = value; updated = performance.now(); limitMs = limit; context = info; };
     const beat = setInterval(() => {
       if (closed || signal.aborted) return;
       begin();
@@ -416,17 +496,20 @@ export function createChat({ cli, models, limitOf, blocked = () => null, session
     const notify = progressMs && !jsonFormat(body) && setInterval(() => {
       if (closed || signal.aborted || sent) return;
       const now = performance.now(), seconds = Math.round((now - started) / 1000);
-      if (lastStage === stage && now - lastNotice < 59_500) return;
-      lastStage = stage;
+      const label = `${stage}:${context?.retryRead ?? ""}:${context?.reads ?? 0}`;
+      if (lastStage === label && now - lastNotice < 59_500) return;
+      lastStage = label;
       lastNotice = now;
       const idle = Math.round((now - updated) / 1000);
       const stalled = idle >= 30 && limitMs != null
         ? `，无进展 ${idle}${limitMs ? `/${Math.ceil(limitMs / 1000)}` : ""} 秒` : "";
       begin();
-      chunk({ reasoning_content: `[Perplexity] ${stages[stage]} · ${seconds} 秒${stalled}\n` });
+      const retry = context?.retryRead ? `重新读取（上次${readIssues[context.retryRead]}） · ` : "";
+      const counts = context ? ` · 计划 ${context.pages} 页，完成 ${context.reads} 次读取` : "";
+      chunk({ reasoning_content: `[Perplexity] ${retry}${stages[stage]}${counts} · ${seconds} 秒${stalled}\n` });
     }, progressMs);
     const grow = (text) => { if (text.length > sent.length && text.startsWith(sent)) { begin(); chunk({ content: text.slice(sent.length) }); sent = text; trace?.visible(); } };
-    complete(body, signal, scope, grow, begin, trace, identified, status).then((r) => {
+    run(grow, begin, status).then((r) => {
       begin();
       const text = r.message.content ?? "";
       if (sent !== text) chunk({ content: text.slice(sent.length) });
@@ -457,6 +540,9 @@ function startTrace(write) {
     report(entry) {
       if (current) write({ ...current, ...stats, delivery: "retry" });
       current = entry;
+    },
+    checked({ issue, missing }) {
+      if (current) Object.assign(current, { readCheck: issue ?? "ok", missingReadChecks: missing });
     },
     finish(message, error) {
       if (message?.content) visible();

@@ -13,12 +13,13 @@ import { createMediaCache, fetchable, normalizeMedia } from "./media.mjs";
 import { judge, stepName } from "./guard.mjs";
 import { deflateSync, inflateSync } from "node:zlib";
 import { createSessions } from "./sessions.mjs";
+import { desktopLookup, environmentOf } from "./desktop.mjs";
 import { readCatalog } from "./speeds.mjs";
 import { build, buildNext, INLINE_CHARS, LINE_CHARS, measure } from "./prompt.mjs";
 import { planToolTurn } from "./results.mjs";
 import { readCalls, repeatCount, validate } from "./toolcalls.mjs";
 import { childEnv, localWindowsPath, safeWindowsName, windowsBin } from "./platform.mjs";
-import { cliError, createCli, createQueue, idleLimit } from "./cli.mjs";
+import { CliError, cliError, createCli, createQueue, idleLimit } from "./cli.mjs";
 
 for (const k of Object.keys(process.env)) if (/_proxy$/i.test(k)) delete process.env[k]; // tests choose their own route
 
@@ -270,6 +271,82 @@ test("anything aimed at a device stops at once and isn't retried", async (t) => 
   }
 });
 
+const compactAsk = "Your task is to create a detailed summary of the conversation so far, covering all previous steps.";
+const compactLead = `CRITICAL: Respond with TEXT ONLY.\n\n${compactAsk}`;
+
+test("native compact: a blocked cloud command costs one attempt, identical client retries stay local, tools still work", async (t) => {
+  const s = await setup(t, [{events:[step("pwd")]},{answer:CALL},{answer:"ok"}], {resumeDesktop:false});
+  const session = "local-parent", headers = {"x-magpie-session":session,"x-magpie-caller-agent":"claude"};
+  s.p["chat.headers"]({model:{providerID:"perplexity-cli"},sessionID:session},{headers});
+  const merged = `<system-reminder>\n${"x".repeat(4096)}\n</system-reminder>\n\n${compactLead}`;
+  const request = {tools:[SHELL],messages:[user("history"),bot("past"),user(merged)]};
+  const fail = await s.ask(request,undefined,headers);
+  assert.equal(fail.status,400);
+  assert.equal((await fail.json()).error.code,"cloud_tool_used");
+  const retry = await s.ask(request,undefined,headers);
+  assert.equal(retry.status,400);
+  assert.equal((await retry.json()).error.code,"compact_retry_blocked");
+  assert.equal(s.log().length,1);
+  assert.ok(s.log()[0].input.includes(merged) && s.log()[0].input.includes("<tool_call>") && s.log()[0].input.includes("arguments JSON schema:"));
+  const normal = await s.ask({...request,messages:[...request.messages,bot("ok"),user("continue")]},undefined,headers);
+  assert.equal((await normal.json()).choices[0].finish_reason,"tool_calls");
+  const changed = await s.ask({...request,messages:[user("history"),bot("past"),user(compactLead+"\nNew instruction")]},undefined,headers);
+  assert.equal((await changed.json()).choices[0].message.content,"ok");
+  assert.equal(s.log().length,3);
+});
+
+test("native compact: a bad attachment read is rejected once even in a stream; a corrected request may proceed", async (t) => {
+  const s = await setup(t,[{answer:"unverified",noRead:true},{answer:"result"}]);
+  const session="local", headers={"x-magpie-session":session,"x-magpie-caller-agent":"claude"};
+  s.p["chat.headers"]({model:{providerID:"perplexity-cli"},sessionID:session},{headers});
+  const body = {stream:true,messages:[user("long input\n".repeat(7000)),bot("past"),
+    user([{type:"text",text:compactAsk},{type:"text",text:"<system-reminder>\nextra\n</system-reminder>"}])]};
+  const fail=await s.ask(body,undefined,headers);
+  assert.equal(fail.status,400);
+  assert.equal((await fail.json()).error.code,"context_not_read");
+  assert.equal((await (await s.ask(body,undefined,headers)).json()).error.code,"compact_retry_blocked");
+  assert.equal(s.log().length,1);
+  assert.ok(s.log()[0].files[0][1].includes("READ-CHECK"));
+  const other = {...headers,"x-magpie-session":"another"};
+  s.p["chat.headers"]({model:{providerID:"perplexity-cli"},sessionID:"another"},{headers:other});
+  const success=await events(await s.ask(body,undefined,other));
+  assert.equal(success.map(e=>e.choices[0].delta.content??"").join(""),"result");
+  assert.equal(s.log().length,2);
+});
+
+test("native compact: no change to corrections for quoted prompts, earlier history, forced tools, or unrelated agents", async () => {
+  for (const mode of ["quoted","earlier","embedded","forced","not-claude","unknown","malformed-reminder"]) {
+    let calls=0;
+    const cli={async run(){ if (++calls===1) throw new CliError("blocked","cloud_tool_used");
+      return {answer:mode==="forced"?CALL:"done"}; }};
+    const ask=createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>Infinity});
+    const text={quoted:`Discuss this prompt: ${compactAsk}`,earlier:"next",embedded:`CRITICAL: Respond with TEXT ONLY ${"x".repeat(2100)} ${compactAsk}`,
+      "malformed-reminder":`<system-reminder>\n${compactAsk}`}[mode]??compactLead;
+    const body={model:"m",messages:[user(compactAsk),bot("prior"),user(text)],tools:[SHELL]};
+    if(mode==="forced")body.tool_choice="required";
+    const response=await ask(body,undefined,"scope",mode!=="unknown",undefined,mode!=="not-claude");
+    assert.equal(response.status,200,mode);
+    assert.equal(calls,2,mode);
+  }
+});
+
+test("native compact: failure deduplication does not serialize in-flight requests or cache successful replies", async () => {
+  const pending=[];
+  const cli={run(){return new Promise(resolve=>pending.push(resolve));}};
+  const ask=createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>Infinity});
+  const body={model:"m",messages:[user("start"),bot("old"),user(compactAsk)]};
+  const send=()=>ask(body,undefined,"scope",true,undefined,true);
+  const first=send(),second=send();
+  await waitForRun(()=>pending,1);
+  assert.equal(pending.length,2);
+  for (const done of pending) done({answer:"ok"});
+  for (const response of await Promise.all([first,second])) assert.equal(response.status,200);
+  const third=send();
+  await waitForRun(()=>pending,2);
+  pending[2]({answer:"new"});
+  assert.equal((await (await third).json()).choices[0].message.content,"new");
+});
+
 test("long input rides one attachment with sentinels, the READ line is checked and stripped", async (t) => {
   const system = Array.from({ length: 9000 }, (_, i) => `第${i}条：规则文字`).join("\n");
   const messages = [{ role: "system", content: system }, { role: "user", content: "现在的问题" }];
@@ -287,10 +364,32 @@ test("long input rides one attachment with sentinels, the READ line is checked a
   const no = await setup(t, [{ answer: "done", noRead: true }]);
   assert.equal((await (await no.ask({ messages })).json()).error.code, "context_not_read");
   assert.equal(no.log().length, 2);
-  // over the limit nothing is sent
-  const r = await ok.ask({ messages: [{ role: "user", content: "x".repeat(3_000_001) }] });
+  // An explicitly set limit is still enforced before any turn is sent.
+  const capped = await setup(t, [], { contextChars: 2_000_000 });
+  const r = await capped.ask({ messages: [{ role: "user", content: "x".repeat(3_000_001) }] });
   assert.equal(r.status, 400);
   assert.equal((await r.json()).error.code, "context_length_exceeded");
+  assert.equal(capped.log().length, 0);
+});
+
+test("long history: default and zero allow more than two million characters, keep tools and resume incrementally", async (t) => {
+  for (const options of [{}, {contextChars:0}]) {
+    const s = await setup(t, [{answer:CALL},{answer:"done"}], options);
+    assert.equal((await listDefault(s.p)).m1.limit.context, 1_000_000);
+    const messages = [user("START\n"+"ordinary input\n".repeat(134000)+"END")];
+    const first = await s.ask({messages,tools:[SHELL]});
+    assert.equal(first.status,200);
+    const m = (await first.json()).choices[0].message;
+    assert.equal(m.tool_calls[0].function.name,"shell");
+    messages.push(m,{role:"tool",tool_call_id:m.tool_calls[0].id,content:"real client result"});
+    const answer = await s.ask({messages,tools:[SHELL]});
+    assert.equal((await answer.json()).choices[0].message.content,"done");
+    const [a,b] = s.log();
+    assert.ok(a.files[0][1].includes("START") && a.files[0][1].includes("END") && a.files[0][1].length>2_000_000);
+    assert.equal(resumedFrom(b),"t0");
+    assert.equal(b.files.length,0);
+    assert.ok(b.input.includes("real client result") && !b.input.includes("ordinary input"));
+  }
 });
 
 test("client leaving, streamed or not, stops the CLI", async (t) => {
@@ -1021,6 +1120,532 @@ test("recovery: grace is bounded and only extends a known interruption in an ide
   assert.equal(take(store).recovering, true);
 });
 
+const hour = 3600_000;
+test("hot update: the old writer finishes last without erasing incoming turns, claims or accounts", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),"mpc-upgrade-"));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const storeFile = path.join(dir,"history"), marker = `${storeFile}.draining`, pending = `${storeFile}.incoming`;
+  const open = () => createSessions({storeFile});
+  const start = {messages:[user("context to keep")]}, follow = recoveryBody();
+  const old = open();
+  for (const scope of ["old","next","claimed"]) old.put("m",start,bot(LONG),scope,[],{scope});
+  const first = old.take("m",follow,"old").session;
+  fs.writeFileSync(marker,"");
+  const original = fs.readFileSync(storeFile);
+  let next = open();
+  assert.equal(next.take("m",follow,"old").miss,"already_taken");
+  assert.equal(next.take("m",follow,"stranger").session,undefined);
+  const taken = next.take("m",follow,"next").session;
+  next.release(taken);
+  next.put("m",follow,bot("new reply"),"next",[],{scope:"next"});
+  assert.equal(next.take("m",follow,"claimed").session.threadId,"claimed");
+  assert.deepEqual(fs.readFileSync(storeFile),original,"only the old host owns the primary file");
+  assert.ok(fs.existsSync(pending));
+  old.release(first);
+  old.put("m",follow,bot("late reply"),"old",[],{scope:"old"});
+  const after = (answer) => ({messages:[...follow.messages,bot(answer),user("finish")]});
+  assert.equal(next.take("m",after("late reply"),"old").session.threadId,"old");
+  next = open();
+  assert.equal(next.take("m",follow,"next").miss,"already_taken");
+  assert.equal(next.take("m",follow,"claimed").miss,"already_taken");
+  assert.equal(next.take("m",after("late reply"),"old").miss,"already_taken");
+  old.put("m",start,bot(LONG),"last",[],{scope:"last"});
+  fs.unlinkSync(marker);
+  assert.equal(next.take("m",after("new reply"),"next").session.threadId,"next");
+  assert.ok(!fs.existsSync(pending));
+  const final = open();
+  assert.equal(final.take("m",follow,"last").session.threadId,"last");
+  assert.equal(final.take("m",after("new reply"),"next").miss,"already_taken");
+  assert.equal(final.take("m",after("late reply"),"old").miss,"already_taken");
+});
+
+test("hot update: late cancellation and an interrupted handoff survive reload without reviving prior claims", (t) => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mpc-upgrade-"));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const storeFile=path.join(dir,"history"), marker=`${storeFile}.draining`;
+  const open=()=>createSessions({storeFile});
+  const old=open(), body={messages:[user("context to keep")]};
+  for (const scope of ["old","moved","returned"]) old.put("m",body,bot(LONG),scope,[],{scope});
+  const running=old.take("m",recoveryBody(),"old").session;
+  fs.writeFileSync(marker,"");
+  const next=open(), move=next.take("m",recoveryBody(),"moved").session;
+  next.interrupted(move,"child");
+  const waiting=next.take("m",recoveryBody(),"returned").session;
+  next.giveBack(waiting);
+  old.interrupted(running);
+  fs.unlinkSync(marker);
+  const again=open();
+  assert.equal(again.take("m",recoveryBody(),"old",undefined,true).recovering,true);
+  assert.equal(again.take("m",recoveryBody(),"moved",undefined,true).miss,"already_taken");
+  assert.equal(again.take("m",recoveryBody(),"child",undefined,true).recovering,true);
+  assert.equal(again.take("m",recoveryBody(),"returned").session.threadId,"returned");
+  assert.deepEqual(fs.readdirSync(dir),["history"]);
+});
+
+test("hot update: an unreadable legacy file cannot be silently overwritten while a new answer is being saved", (t) => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mpc-upgrade-"));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const storeFile=path.join(dir,"history"), marker=`${storeFile}.draining`;
+  const open=()=>createSessions({storeFile}), body={messages:[user("context to keep")]};
+  open().put("m",body,bot(LONG),"old",[],{scope:"old"});
+  const good=fs.readFileSync(storeFile);
+  fs.writeFileSync(marker,"");
+  const next=open();
+  fs.writeFileSync(storeFile,"partial");
+  fs.unlinkSync(marker);
+  next.put("m",body,bot(LONG),"new",[],{scope:"new"});
+  assert.equal(fs.readFileSync(storeFile,"utf8"),"partial");
+  assert.ok(fs.existsSync(`${storeFile}.incoming`));
+  fs.writeFileSync(storeFile,good);
+  const restored=open();
+  for (const scope of ["old","new"]) assert.equal(restored.take("m",recoveryBody(),scope).session.threadId,scope);
+  fs.writeFileSync(`${storeFile}.incoming`,"incomplete");
+  assert.throws(open,/Unreadable incoming/);
+  assert.equal(fs.readFileSync(`${storeFile}.incoming`,"utf8"),"incomplete");
+});
+
+test("hot update: eviction stays bounded and a late complete v4 history is available to an already running host", (t) => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mpc-upgrade-"));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const storeFile=path.join(dir,"history"), marker=`${storeFile}.draining`;
+  const open=()=>createSessions({storeFile});
+  const old=open(), messages=Array.from({length:41},(_,i)=>i%2?bot(`prior ${i}`):user(`question ${i}`));
+  const past={messages}, body={messages:[...messages,bot(LONG),user("finish")]};
+  old.put("m",past,bot(LONG),"lead",[],{scope:"old"});
+  const prior=old.take("m",body,"old");
+  fs.writeFileSync(marker,"");
+  const next=open();
+  for (let i=0;i<70;i++) next.put("m",past,bot(LONG),`worker-${i}`,[],{scope:`worker-${i}`});
+  old.release(prior.session);
+  old.put("m",body,bot("late"),"lead",[],{scope:"old",now:old.snapshot("m",body,[],"old")});
+  assert.equal(JSON.parse(inflateSync(fs.readFileSync(storeFile))).version,4);
+  const last={messages:[...body.messages,bot("late"),user("done")]};
+  const now=next.snapshot("m",last,[],"old");
+  const taken=next.take("m",last,"old",now);
+  assert.equal(taken.session.threadId,"lead");
+  assert.deepEqual(taken.fresh,[user("done")]);
+  fs.unlinkSync(marker);
+  next.put("m",last,bot("ok"),"lead",[],{scope:"old",now});
+  const data=JSON.parse(inflateSync(fs.readFileSync(storeFile)));
+  assert.equal(data.sessions.length,64);
+  assert.equal(open().take("m",body,"worker-69").session.threadId,"worker-69");
+  assert.equal(open().take("m",body,"worker-0").session,undefined);
+});
+
+test("continuity: identified, unused checkpoints survive a long break and reload, within the configured and cloud lifetimes", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-age-")), storeFile = path.join(dir, "sessions");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessions = createSessions({ storeFile });
+  sessions.put("m", { messages: [user("context to keep")] }, bot(LONG), "private", [], { scope: "a" });
+  const data = JSON.parse(inflateSync(fs.readFileSync(storeFile)));
+  const probe = (age, props = {}, sessionHours) => {
+    const raw = structuredClone(data);
+    Object.assign(raw.sessions[0], { at: Date.now() - age * hour }, props);
+    fs.writeFileSync(storeFile, deflateSync(JSON.stringify(raw)));
+    return createSessions({storeFile, sessionHours}).take("m", recoveryBody(), "a");
+  };
+  assert.equal(probe(0.5).checkResume, false);
+  assert.equal(probe(10).checkResume, true);
+  assert.equal(probe(23.5).session.threadId, "private");
+  assert.equal(probe(10, { identified: undefined }).checkResume, true, "old scoped checkpoint");
+  for (const args of [[24.01], [10, {}, 1], [10, {}, 9], [2, {identified:false}],
+    [2, {used:true}], [0.25, {bornAt:Date.now()-25*hour}], [-1]]) {
+    assert.equal(probe(...args).miss, "no_sessions");
+  }
+});
+
+test("continuity: an aged checkpoint checks the exact private thread once, then a normal follow-up sends only the delta", async (t) => {
+  const s = await setup(t, [{answer:LONG}, {answer:R1}, {answer:"done"}]);
+  recoveryCli(s.dir, {status:"completed"});
+  await s.ask({messages:[user("context to keep")]}, undefined, recoveryHeaders);
+  await s.p.dispose();
+  const options = fakeOptions(s.dir), data = JSON.parse(inflateSync(fs.readFileSync(options.sessionStore)));
+  const at = data.sessions[0].at -= 10 * hour;
+  fs.writeFileSync(options.sessionStore, deflateSync(JSON.stringify(data)));
+  const p = await plugin({}, options);
+  t.after(() => p.dispose());
+  const {fetch} = await p.auth.loader(s.auth);
+  const post = (body) => fetch("https://x.invalid/v1/chat/completions", {method:"POST",headers:recoveryHeaders,
+    body:JSON.stringify({model:"m1", ...body})});
+  assert.equal((await post(recoveryBody())).status, 200);
+  assert.equal((await post({messages:[...recoveryBody().messages, bot(R1), user("finish")]})).status, 200);
+  assert.deepEqual(s.log().map(resumedFrom), [null,"t0","t0"]);
+  assert.ok(!s.log()[1].input.includes("context to keep"));
+  assert.equal(fs.readFileSync(path.join(s.dir,"session.log"), "utf8").trim(), "computer session show t0 --json");
+  assert.equal(JSON.parse(inflateSync(fs.readFileSync(options.sessionStore))).sessions.at(-1).bornAt, at);
+  assert.equal(runsOf(s.dir)[1].resumeCheck, "age");
+  assert.equal(runsOf(s.dir)[2].resumeCheck, undefined);
+});
+
+test("continuity: cloud checks require exact ID, completed private model and effort, and refuse an inconclusive check", async (t) => {
+  const s = await setup(t, []), cli = createCli(fakeOptions(s.dir));
+  t.after(() => cli.dispose());
+  const check = () => cli.resumable("t0","m1","medium");
+  assert.equal(await cli.resumable("last","m1","medium"), false);
+  for (const change of [{}, {archived:true}, {model:"other"}, {effort:"high"}, {incognito:false}, {status:"expired"}, {status:"cancelled"}]) {
+    recoveryCli(s.dir, {status:"completed", ...change});
+    assert.equal(await check(), Object.keys(change).length === 0);
+  }
+  for (const change of [{id:"different"}, {status:"running"}, {status:"pending"}, {status:"unknown"},
+    {incognito:null}, {model:undefined}, {effort:""}]) {
+    recoveryCli(s.dir, {status:"completed", ...change});
+    await assert.rejects(check, {code:"resume_unconfirmed"});
+  }
+  recoveryCli(s.dir, {error:{code:"session_not_found"}});
+  assert.equal(await check(), false);
+  assert.equal(s.log().length, 0);
+});
+
+test("continuity: only an explicit expired or missing session resolves an otherwise ambiguous CLI exit 2", async (t) => {
+  const s = await setup(t, []), cli = createCli(fakeOptions(s.dir));
+  t.after(() => cli.dispose());
+  for (const [code,error,missing] of [
+    ["invalid_request","This incognito session has expired.",true],
+    ["invalid_arguments","Unknown session: t0",true],
+    ["invalid_request","隐身会话已过期。",true],
+    ["invalid_request","Session lookup failed: credentials expired",false],
+    ["invalid_arguments","Unknown session setting",false],
+    ["invalid_arguments","Bad flags",false],
+    ["network_error","Session not found",false],
+  ]) {
+    fs.writeFileSync(path.join(s.dir,"fake.mjs"), `console.log(JSON.stringify(${JSON.stringify({error,code})}));process.exitCode=2;`);
+    const check = cli.resumable("t0","m1","medium");
+    if (missing) assert.equal(await check,false);
+    else await assert.rejects(check, {code});
+  }
+  assert.equal(s.log().length,0);
+});
+
+const localId = (n) => `12345678-aaaa-4bbb-9ccc-${String(n).padStart(12, "0")}`;
+const desktopDir = "D:\\新建 项目\\code";
+const desktopHistory = () => {
+  const id = "call_0123456789abcdef01234567";
+  const m = {role:"assistant",content:null,tool_calls:[{id,type:"function",function:{name:"Read",arguments:'{"file_path":"file"}'}}]};
+  return {messages:[user("inspect"),m,{role:"tool",tool_call_id:id,content:"sensitive result"},bot(LONG),user("next")]};
+};
+const desktopStore = () => {
+  const sessions = createSessions(), body = desktopHistory();
+  const saved = sessions.put("m xhigh", {messages:body.messages.slice(0,-2)}, body.messages.at(-2), "private", [], {scope:"old"});
+  saved.at -= 10 * hour;
+  return {sessions, saved, body};
+};
+
+test("continuity: only a direct local Desktop edge in the same project can name a parent", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-desktop-"));
+  t.after(() => fs.rmSync(root, {recursive:true,force:true}));
+  const dir = path.join(root, localId(1), localId(2));
+  fs.mkdirSync(dir, {recursive:true});
+  const session = localId(3), child = localId(4), at = Date.now()-10000;
+  const edge = {child,parent:session,at,cwd:desktopDir,forkPoint:localId(7)};
+  const record = {recordKind:"ccd",isArchived:false,cwd:desktopDir,sessionId:`local_${localId(5)}`,
+    cliSessionId:child,priorCliSessionIds:[session],rewindEdges:[edge]};
+  const write = (item) => fs.writeFileSync(path.join(dir,`${item.sessionId}.json`),JSON.stringify(item));
+  const lookup = desktopLookup(child, encodeURIComponent(desktopDir), id => id === session ? "old" : "other", root);
+  write(record);
+  assert.deepEqual(await lookup(at-hour), {scope:"old",at});
+  assert.equal(await lookup(at+10), undefined, "no checkpoint from after the rewind");
+  for (const invalid of [{isArchived:true}, {cwd:"D:/elsewhere"}, {recordKind:"other"}, {priorCliSessionIds:[]},
+    {rewindEdges:[]}, {rewindEdges:[{...edge,parent:localId(9)},edge]},
+    ...[{child:localId(6)}, {parent:child}, {cwd:"D:/other"}, {forkPoint:null}, {forkPoint:[localId(7)]}, {at:Date.now()+hour}]
+      .map(change=>({rewindEdges:[{...edge,...change}]}))]) {
+    write({...record, ...invalid});
+    assert.equal(await lookup(at-hour), undefined);
+  }
+  write(record);
+  write({...record, sessionId:`local_${localId(8)}`});
+  assert.equal(await lookup(at-hour), undefined, "conflicting owners");
+  for (const cwd of ["Q:relative", "\\\\server\\share", "X:\\..\\dir", "%ZZ"]) {
+    assert.equal(desktopLookup(child, cwd, () => "old", root), undefined);
+  }
+  assert.equal(desktopLookup("../../file", desktopDir, () => "old", root), undefined);
+});
+
+test("continuity: a new shell folder needs the same live CLI ID, an unchanged Desktop project and an explicitly registered child", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mpc-folder-"));
+  t.after(() => fs.rmSync(root,{recursive:true,force:true}));
+  const dir = path.join(root, localId(1), localId(2));
+  fs.mkdirSync(dir,{recursive:true});
+  const child = `${desktopDir}\\deep\\子目录`, session = localId(4), since = Date.now()-hour;
+  const record = {
+    recordKind:"ccd", isArchived:false, cliSessionId:session, lastAssistantCliSessionId:session,
+    sessionId:`local_${localId(7)}`, cwd:desktopDir, originCwd:desktopDir, createdAt:since-100,
+    folderPlace:{cwd:desktopDir,realPath:desktopDir}, gitAnchorsFolderRealpath:desktopDir, shellFolders:[child],
+  };
+  const write = (change = {}) => fs.writeFileSync(path.join(dir,`${record.sessionId}.json`),JSON.stringify({...record,...change}));
+  const encode = s => encodeURIComponent(s).replace("%3A",":");
+  const lookup = (folder) => desktopLookup(session,encode(folder),(id,encoded)=>`${id}:${encoded}`,root)(since);
+  write();
+  const result = await lookup(child);
+  assert.equal(result.scope,`${session}:${encode(desktopDir)}`);
+  assert.deepEqual(result.move,{from:desktopDir,to:child});
+  const second = `${desktopDir}\\other\\child`, env = (from,to) => ` - Primary working directory: ${to} (was ${from})`;
+  const now = {system:env(child,second),msgs:[{role:"assistant",calls:"[[1]]"}]};
+  const move = (from,to,extra={}) => desktopLookup(session,encode(to),(id,encoded)=>`${id}:${encoded}`,root)(since,{...now,system:env(from,to),...extra});
+  write({shellFolders:[child,second]});
+  assert.equal((await move(child,second)).scope,`${session}:${encode(child)}`);
+  assert.equal((await move(child,desktopDir)).scope,`${session}:${encode(child)}`);
+  const merged = `Your task is to create a detailed summary of the conversation so far.\n\n<system-reminder>\n# Environment update\n${env(child,second)}\n</system-reminder>`;
+  const combined = text => move(child,second,{system:"",msgs:[...now.msgs,{role:"user",text}]});
+  assert.equal((await combined(merged)).scope,`${session}:${encode(child)}`);
+  assert.equal((await combined(merged + "\n\nanother instruction")).scope,`${session}:${encode(child)}`);
+  assert.equal((await combined(merged.replace("# Environment update","quoted example")))?.scope,`${session}:${encode(desktopDir)}`);
+  assert.equal(await combined(merged+"\n"+merged.replace(child,desktopDir)),undefined);
+  const before=localId(16),edge={child:session,parent:before,cwd:desktopDir,at:Date.now()-1000,forkPoint:localId(7)};
+  const linked = {shellFolders:[child,second],priorCliSessionIds:[before],rewindEdges:[edge]};
+  write(linked);
+  assert.deepEqual(await combined(merged),{scope:`${before}:${encode(child)}`,move:{root:desktopDir,from:child,to:second},at:edge.at,crossId:true});
+  for (const change of [{pendingRewind:{cliSessionId:session}}, {priorCliSessionIds:[]}, {rewindEdges:[edge,edge]},
+    ...[{parent:session},{at:since-10},{at:Date.now()+hour},{child:before},{forkPoint:null},{cwd:child}].map(o=>({rewindEdges:[{...edge,...o}]}))]) {
+    write({...linked,...change});
+    assert.equal((await combined(merged))?.scope,`${session}:${encode(child)}`);
+  }
+  write({...linked,cliSessionId:before,pendingRewind:{cliSessionId:before}});
+  assert.equal(await combined(merged),undefined,"pending records cannot identify a new child ID");
+  assert.equal(await move(child,second,{system:env(child,second)+"\n"+env(desktopDir,second)}),undefined);
+  assert.equal(await move("D:\\elsewhere",second),undefined);
+  write({shellFolders:[second]});
+  assert.equal(await move(child,second),undefined);
+  for (const change of [{isArchived:true},{originCwd:child},{gitAnchorsFolderRealpath:child},
+    {createdAt:since+1},{lastAssistantCliSessionId:localId(9)},{cliSessionId:localId(9)},
+    {folderPlace:{cwd:desktopDir,realPath:"D:\\other"}},{shellFolders:[]},{shellFolders:[`${child}\\other`]}]) {
+    write(change);
+    assert.equal(await lookup(child),undefined);
+  }
+  for (const other of [`${desktopDir}-other\\child`, "E:\\elsewhere", "D:\\different"]) {
+    write({shellFolders:[other]});
+    assert.equal(await lookup(other),undefined);
+  }
+});
+
+test("continuity: extract complete Desktop environment updates from joined messages only", () => {
+  const line = ` - Primary working directory: ${desktopDir}\\sub (was ${desktopDir})`;
+  const update = `<system-reminder>\n# Environment update\n${line}\n</system-reminder>`;
+  const earlier = "<system-reminder>\nSomething else\n</system-reminder>";
+  const get = (text,role="user") => environmentOf({role,text}).includes(line);
+  assert.ok(get(`instruction\n\n${update}\n\n${earlier}`));
+  assert.ok(get(`${earlier}\r\n${update.replaceAll("\n","\r\n")}\r\ninstruction`));
+  for (const text of [line, `${earlier}\n${line}\n${earlier}`, `quote: ${update}`,
+    update.slice(0,-1), `${update.slice(0,-18)}\n${earlier}`, `${earlier}\n${update.replace("# Environment update","other")}`]) {
+    assert.ok(!get(text));
+  }
+  assert.ok(!get(update,"tool") && !get(update,"assistant"));
+});
+
+test("continuity: Claude's optional Edit default can complete only the last unchanged batch during a shell move", () => {
+  const move = {from:desktopDir,to:`${desktopDir}\\other`};
+  const key = "m xhigh";
+  const tools = () => [{name:"Edit",parameters:{type:"object",required:["file_path","old_string","new_string"],
+    properties:{replace_all:{type:"boolean",default:false}}}}];
+  for (const mode of ["ok","no-schema","no-original","different-default","required","true","string","added","path","old","new","removed","other-tool","different-id","missing-result","changed-peer","earlier"]) {
+    const sessions=createSessions(), oldTools=tools(), current=tools();
+    const [q,batch,result]=desktopHistory().messages;
+    const id="call_1123456789abcdef01234567";
+    const args={file_path:"file",old_string:"before",new_string:"after"};
+    if (mode==="removed") args.replace_all=false;
+    const edit={id,type:"function",function:{name:mode==="other-tool"?"Other":"Edit",arguments:JSON.stringify(args)}};
+    batch.tool_calls.push(edit);
+    if (mode==="no-original") oldTools.pop();
+    if (mode==="no-schema") current.pop();
+    if (mode==="different-default") current[0].parameters.properties.replace_all.default=true;
+    if (mode==="required") current[0].parameters.required.push("replace_all");
+    const messages=[{role:"system",content:` - Primary working directory: ${desktopDir}`},q];
+    const replies=[{...result,tool_call_id:id},result];
+    const past={messages,tools:oldTools};
+    const later=structuredClone(batch);
+    if (mode==="earlier") {
+      messages.push(batch,...replies,user("more"));
+      later.tool_calls=[{...later.tool_calls[0],id:"call_2123456789abcdef01234567"}];
+    }
+    const stored=sessions.put(key,past,later,"live",[],{scope:"a"});
+    const echoed=structuredClone(batch), input={...args,replace_all:false};
+    if(mode==="true") input.replace_all=true;
+    if(mode==="string") input.replace_all="false";
+    if(mode==="added") input.extra=false;
+    if(mode==="path") input.file_path="other";
+    if(mode==="old") input.old_string="other";
+    if(mode==="new") input.new_string="other";
+    if(mode==="removed") delete input.replace_all;
+    if(mode==="different-id") echoed.tool_calls[1].id=replies[0].tool_call_id="call_3123456789abcdef01234567";
+    if(mode==="missing-result") replies.shift();
+    if(mode==="changed-peer") echoed.tool_calls[0].function.arguments='{"file_path":"another"}';
+    echoed.tool_calls[1].function.arguments=JSON.stringify(input);
+    const next = mode==="earlier" ? [messages[0],q,echoed,...replies,messages.at(-1),later,{...result,tool_call_id:later.tool_calls[0].id}] : [...messages,echoed,...replies];
+    const update = `<system-reminder>\n# Environment update\n - Primary working directory: ${move.to} (was ${move.from})\n</system-reminder>`;
+    const body = {messages:[...next,user(`Please compact.\n\n${update}`)],tools:current};
+    const now=sessions.snapshot(key,body,current,"b");
+    assert.equal(!!sessions.desktopSince(key,"b",now),mode==="ok",mode);
+    const taken=sessions.take(key,body,"b",now,true,{scope:"a",at:Date.now(),move});
+    assert.equal(!!taken.reopened,mode==="ok",mode);
+    if (mode==="ok") {
+      assert.ok(taken.checkResume && taken.changes.includes("replace_all"));
+      assert.ok(!stored.msgs.at(-1).calls.includes("replace_all") && now.msgs[1].calls.includes("replace_all"));
+      assert.equal(taken.fresh.length,3);
+    }
+  }
+});
+
+test("continuity: moving between registered subfolders still requires a matching prior environment and whole batch", () => {
+  const root=desktopDir, from=`${root}\\old\\a`,to=`${root}\\new`,move={root,from,to};
+  const env=(a,b)=>user(`<system-reminder>\n - Primary working directory: ${b} (was ${a})\n</system-reminder>`);
+  for (const mode of ["valid","wrong-source","missing","stale","plain","wrong-root","conflict"]) {
+    const sessions=createSessions(),[q,call,result]=desktopHistory().messages;
+    const past={messages:[{role:"system",content:` - Primary working directory: ${mode==="wrong-root"?from:root}`},q]};
+    if(mode!=="missing")past.messages.push(env(root,mode==="wrong-source"?to:from));
+    if(mode==="stale")past.messages.push(env(from,root));
+    sessions.put("m xhigh",past,call,"original",[],{scope:"a"});
+    const update=env(from,to);
+    if(mode==="plain")update.content=update.content.split("\n")[1];
+    const body={messages:[...past.messages,call,result,update]};
+    const taken=sessions.take("m xhigh",body,"b",undefined,true,{scope:mode==="conflict"?"unknown":"a",at:Date.now(),move});
+    assert.equal(!!taken.reopened,mode==="valid",mode);
+    if (taken.session) assert.ok(taken.checkResume && taken.fresh.length===2 && taken.session.threadId==="original");
+  }
+});
+
+test("continuity: a return to the project root requires spent, unchanged, unclaimed earlier history there", () => {
+  for (const mode of ["ok","claimed","unused","other-branch","interrupted"]) {
+    const sessions = createSessions(), child = `${desktopDir}\\a`, key = "m xhigh";
+    const [q,call,result] = desktopHistory().messages;
+    const sys = {role:"system",content:` - Primary working directory: ${desktopDir}`};
+    const moved = (from,to)=>user(`<system-reminder>\n - Primary working directory: ${to} (was ${from})\n</system-reminder>`);
+    const earlier = sessions.put(key,{messages:[sys,q]},call,"thread",[],{scope:"root"});
+    const first = {messages:[sys,q,call,result,moved(desktopDir,child)]};
+    if (mode !== "unused") {
+      const claimed = sessions.take(key,first,"root").session;
+      if (mode !== "claimed") sessions.release(claimed);
+    }
+    if (mode === "other-branch") earlier.msgs[0].text = "elsewhere";
+    if (mode === "interrupted") sessions.interrupted(earlier);
+    const id = "call_1123456789abcdef01234567", next = {...call,tool_calls:[{...call.tool_calls[0],id}]};
+    sessions.put(key,first,next,"thread",[],{scope:"child"});
+    const body = {messages:[...first.messages,next,{...result,tool_call_id:id},moved(child,desktopDir)]};
+    const now = sessions.snapshot(key,body,[],"root");
+    assert.equal(!!sessions.desktopSince(key,"root",now),mode==="ok",mode);
+    const parent = {scope:"child",at:Date.now(),move:{from:child,to:desktopDir,root:desktopDir}};
+    const turn = sessions.take(key,body,"root",now,false,parent);
+    assert.equal(!!turn.reopened,mode==="ok",mode);
+  }
+});
+
+test("continuity: a shell move requires a new environment update and the exact outstanding batch, independent of result order", () => {
+  const to = `${desktopDir}\\inner`, move = {from:desktopDir,to};
+  const old = ` - Primary working directory: ${desktopDir}`;
+  const update = `Environment changed:\n - Primary working directory: ${to} (was ${desktopDir})`;
+  for (const mode of ["system","reminder","no-update","old-update","wrong-from","no-proof","cross-id","missing","wrong-id","duplicate","changed"]) {
+    const sessions = createSessions(), msg = desktopHistory().messages;
+    const call = {...msg[1].tool_calls[0],id:"call_1123456789abcdef01234567"};
+    msg[1].tool_calls.push(call);
+    const start = {role:"system",content:mode==="old-update" ? `${old}\n${update}` : old};
+    const past = {messages:[start,msg[0]]};
+    sessions.put("m xhigh",past,msg[1],"t",[],{scope:"root"});
+    const replies = [{...msg[2],tool_call_id:call.id},msg[2]];
+    if (mode==="missing") replies.pop();
+    if (mode==="wrong-id") replies[0].tool_call_id = "different";
+    if (mode==="duplicate") replies.push(msg[2]);
+    if (mode==="changed") msg[0].content += " changed";
+    const body = {messages:[...past.messages,msg[1],...replies]};
+    if (mode==="reminder") body.messages.push(user(`<system-reminder>\n${update}\n</system-reminder>`));
+    else if (mode!=="no-update") body.messages.push({role:"system",content:mode==="wrong-from" ? update.replace(`(was ${desktopDir})`,"(was another)") : update});
+    const source = mode==="no-proof" ? undefined : {scope:"root",at:Date.now(),move:mode==="cross-id"?undefined:move};
+    const taken = sessions.take("m xhigh",body,"child",undefined,true,source);
+    const expected = ["system","reminder"].includes(mode);
+    assert.equal(!!taken.reopened,expected,mode);
+    if (expected) {
+      assert.equal(taken.checkResume,true);
+      assert.deepEqual(taken.fresh.slice(0,2),replies);
+      assert.ok(taken.changes.includes(to) || taken.fresh.some(m=>m.content.includes(to)));
+    }
+  }
+});
+
+test("continuity: only an exact, unclaimed Desktop tip backed by a real call and result can move", () => {
+  const same = () => ({scope:"old",at:Date.now()});
+  for (const change of [
+    ({saved})=>{saved.used=true;}, ({saved})=>{saved.interrupted=true;}, ({saved})=>{saved.cut={calls:1};},
+    ({saved})=>{saved.key="m medium";}, ({saved})=>{saved.key="m xhigh priority fast";},
+    ({body})=>{body.messages[2].content+="!";}, ({body})=>{body.messages[1].tool_calls[0].function.arguments='{"file_path":"other"}';},
+    ({body})=>{body.messages[0].content+="!";}, ({body})=>{body.messages.splice(3,1);},
+    ({body})=>{body.messages.push(bot("different"),user("other"));},
+    ({saved,body})=>{saved.msgs[2].id=body.messages[2].tool_call_id="call_1";},
+    ({sessions,body})=>{sessions.put("m xhigh",body,bot("newer"),"newer",[],{scope:"old"});},
+    ({sessions,body})=>{sessions.put("m xhigh",body,bot("already here"),"other",[],{scope:"new"});},
+  ]) {
+    const data = desktopStore();
+    change(data);
+    assert.equal(data.sessions.take("m xhigh",data.body,"new",undefined,true,same()).session, undefined);
+  }
+  const {sessions,body} = desktopStore();
+  assert.equal(sessions.take("m xhigh",body,"new").session,undefined);
+  assert.equal(sessions.take("m xhigh",body,"new",undefined,true,{scope:"other",at:Date.now()}).session,undefined);
+  const resumed = sessions.take("m xhigh",body,"new",undefined,true,same());
+  assert.ok(resumed.reopened && resumed.checkResume && !resumed.recovering);
+  assert.deepEqual(resumed.fresh, [user("next")]);
+  assert.equal(sessions.take("m xhigh",body,"another",undefined,true,same()).session, undefined);
+});
+
+test("continuity: a matched call does not excuse missing, duplicated or reordered batches after a Desktop ID change", () => {
+  for (const mode of ["valid","missing","duplicate","orphan","late"]) {
+    const body = desktopHistory(), sessions = createSessions();
+    const m = body.messages[1], result = body.messages[2];
+    const call = {...m.tool_calls[0],id:"call_1123456789abcdef01234567"};
+    m.tool_calls.push(call);
+    const second = {...result,tool_call_id:call.id};
+    if (mode !== "missing") body.messages.splice(2,0,second);
+    if (mode === "duplicate") second.tool_call_id = call.id = result.tool_call_id;
+    if (mode === "orphan") body.messages.splice(3,0,{...result,tool_call_id:"extra"});
+    if (mode === "late") body.messages.splice(3,0,bot("earlier"));
+    sessions.put("m xhigh", {messages:body.messages.slice(0,-2)}, body.messages.at(-2), "private", [], {scope:"old"});
+    const taken = sessions.take("m xhigh", body, "new", undefined, true, {scope:"old",at:Date.now()});
+    assert.equal(!!taken.reopened, mode === "valid", mode);
+  }
+});
+
+test("continuity: Desktop verifies before sending, releases on preflight failure and binds the next turn to the new ID", async () => {
+  const {sessions,body} = desktopStore();
+  const seen = [], checks = [], lookups = [];
+  const cli = {
+    async resumable(...args) {
+      checks.push(args.slice(0,3));
+      if (checks.length === 1) throw Object.assign(new Error("offline"), {code:"network_error"});
+      return true;
+    },
+    async run({text, resume}) { seen.push({text,resume}); return {answer:"yes",threadId:resume}; },
+  };
+  const lookup = async since => { lookups.push(since); return {scope:"old",at:Date.now()}; };
+  const ask = createChat({cli,sessions,models:async()=>[{id:"m",efforts:["xhigh"]}],limitOf:()=>100000});
+  const send = () => ask({...body,model:"m",reasoning_effort:"xhigh"},undefined,"new",true,lookup);
+  assert.equal((await (await send()).json()).error.code, "network_error");
+  assert.equal(seen.length,0);
+  assert.equal((await send()).status,200);
+  body.messages.push(bot("yes"),user("more"));
+  assert.equal((await send()).status,200);
+  assert.deepEqual(checks,[["private","m","xhigh"],["private","m","xhigh"]]);
+  assert.equal(lookups.length,2);
+  assert.deepEqual(seen.map(x=>x.resume),["private","private"]);
+  assert.ok(seen.every(x=>!x.text.includes("sensitive result")));
+});
+
+test("continuity: expired threads start fresh before a single send, parallel verification cannot double-claim", async () => {
+  const {sessions,body} = desktopStore();
+  let release, calls = 0;
+  const pending = new Promise(resolve=>{release=resolve;});
+  const cli = {resumable:()=>pending,async run({text,resume}) {
+    calls++;
+    assert.equal(resume,undefined);
+    assert.match(text,/sensitive result/);
+    return {threadId:"fresh",answer:"done"};
+  }};
+  const ask = createChat({cli,sessions,models:async()=>[{id:"m",efforts:["xhigh"]}],limitOf:()=>100000});
+  const send = () => ask({...body,model:"m",reasoning_effort:"xhigh"},undefined,"old",true);
+  const started = send();
+  const other = await send();
+  assert.equal((await other.json()).error.code,"recovery_in_progress");
+  assert.equal(calls,0);
+  release(false);
+  assert.equal((await started).status,200);
+  assert.equal(calls,1);
+});
+
 test("recovery: unconfirmed stop blocks sending, client can retry in the same chat after confirmation", async (t) => {
   const s = await setup(t, [{ answer: LONG }, { hang: true }, { answer: R1 }]);
   await (await interruptTurn(s)).waiting;
@@ -1713,10 +2338,81 @@ test("codes found by searching the attachment don't count as reading it", async 
   const grep = { type: "item.completed", item: { id: "g", kind: "step", tool_name: "grep", status: "completed", title: "Searching", detail: [{ kind: "note", text: "READ-CHECK" }] } };
   const messages = [user(longText())];
   const no = await setup(t, [{ answer: "done", events: [grep], unread: true }]);
-  assert.equal((await (await no.ask({ messages })).json()).error?.code, "context_not_read");
+  const {error} = await (await no.ask({ messages })).json();
+  assert.equal(error.code, "context_not_read");
+  assert.match(error.message, /使用了搜索/);
+  assert.doesNotMatch(error.message, /校验码缺失/);
+  assert.ok(runsOf(no.dir).every(r=>r.readCheck==="search_without_reads" && r.searched && !r.reads));
   assert.equal(no.log().length, 2);
   const ok = await setup(t, [{ answer: "done", events: [grep] }]);
   assert.equal((await ok.ask({ messages })).status, 200, "a search besides the full read is fine");
+});
+
+test("read diagnostics: no header and invalid header have separate reasons, never expose text or count all codes as missing", async (t) => {
+  const s = await setup(t, [
+    {answer:"secret-failed-answer",noRead:true},
+    {answer:"**READ:** 012345\nsecond-secret",noRead:true},
+  ]);
+  const r = await s.ask({messages:[user(longText(5000))]});
+  const {error} = await r.json();
+  const runs = runsOf(s.dir);
+  assert.equal(error.code,"context_not_read");
+  assert.match(error.message,/格式错误/);
+  assert.deepEqual(runs.map(x=>x.readCheck),["missing_line","invalid_line"]);
+  assert.deepEqual(runs.map(x=>x.delivery),["retry","context_not_read"]);
+  assert.equal(runs[1].retryRead,"missing_line");
+  assert.ok(runs.every(x=>x.contextPages>1 && x.reads===x.contextPages && x.readChecks>=12 && x.missingReadChecks===undefined));
+  assert.doesNotMatch(JSON.stringify([runs,error]),/校验码缺失|secret|012345|garden tidy|context-01/);
+});
+
+test("read diagnostics: only a parsed READ line can produce a missing-code count", async (t) => {
+  const s = await setup(t, [{answer:"not delivered"}]);
+  fs.writeFileSync(path.join(s.dir,"fake.mjs"),FAKE.replace("...marks, ...(s.extra", "...marks.slice(1), ...(s.extra"));
+  const r = await s.ask({messages:[user(longText(4000))]});
+  const {error} = await r.json(), runs = runsOf(s.dir);
+  assert.equal(error.code,"context_not_read");
+  assert.match(error.message,/1\/12 个校验码/);
+  assert.equal(runs.length,2);
+  assert.ok(runs.every(x=>x.missingReadChecks===1 && x.readCheck==="missing_codes"));
+  assert.ok(!fs.existsSync(fakeOptions(s.dir).sessionStore));
+});
+
+test("read diagnostics: count completed read events once per ID, never count failures as evidence", async (t) => {
+  const read = (id, status) => ({type:"item.completed", item:{id,kind:"step",tool_name:"read",status,title:"redacted"}});
+  const s = await setup(t, [{answer:"rejected",unread:true,events:[
+    read("r1","completed"),read("r1","completed"),read("r2","failed"),
+    {type:"item.completed",item:{id:"g1",kind:"step",tool_name:"grep",status:"completed"}},
+  ]}]);
+  const input = "a".repeat(100000);
+  const {error} = await (await s.ask({messages:[user(input)]})).json();
+  assert.equal(error.code,"context_not_read");
+  assert.ok(runsOf(s.dir).every(r=>r.contextPages===2 && r.reads===1 && r.readFailures===1 && r.readCheck==="search_without_reads"));
+});
+
+test("read progress: show planned pages, changing counts and the reason for correction outside visible text", async () => {
+  let calls = 0;
+  const cli = {async run({text,files,onStatus,onRead}) {
+    calls++;
+    const reads = (text.match(/offset \d+ limit \d+/g)??[]).length;
+    assert.ok(reads>=2);
+    onStatus("reading",0);
+    for (const count of [1,2]) {
+      onRead(count);
+      await new Promise(resolve=>setTimeout(resolve,75));
+    }
+    const answer = calls===1 ? "unverified content" : `READ: ${files[0].marks.join(",")}\nverified`;
+    return {answer,reads:2};
+  }};
+  const chat = createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>200000,progressMs:10});
+  const stream = await events(await chat({model:"m",stream:true,messages:[user("a".repeat(100000))]}));
+  const status = stream.map(e=>e.choices[0].delta.reasoning_content).filter(Boolean);
+  assert.equal(calls,2);
+  assert.ok(status.some(s=>s.includes("计划 2 页，完成 1 次读取")));
+  assert.ok(status.some(s=>s.includes("计划 2 页，完成 2 次读取")));
+  assert.ok(status.some(s=>s.includes("重新读取") && s.includes("没有 READ 校验行")));
+  assert.ok(status.length<=4);
+  assert.equal(stream.map(e=>e.choices[0].delta.content??"").join(""),"verified");
+  assert.doesNotMatch(JSON.stringify(stream),/READ:|context-01|unverified content/);
 });
 
 test("tools held back on one turn are defined when a resumed turn offers them", async (t) => {
@@ -2281,6 +2977,58 @@ const lookups = [
 ];
 const lookupBlock = (...paths) => `<tool_call>${JSON.stringify(paths.map((file_path) => ({ name: "Read", arguments: { file_path } })))}</tool_call>`;
 const returned = (m, i, content) => ({ role: "tool", tool_call_id: m.tool_calls[i].id, content });
+
+test("read retry: full replay keeps compaction and raw history, honors opt-out and never reuses earlier codes", async (t) => {
+  const result = Array.from({length:8000},(_,i)=>`${i+1}\ttext on line ${i}`).join("\n");
+  const messages = [user("read"),...round(1,{value:result}),bot("read OK"),user("continue")];
+  for (const compactToolResults of [true,false]) {
+    const s = await setup(t,[{noRead:true,answer:"unsafe"},{answer:"OK"}],{compactToolResults});
+    const res = await s.ask({messages,tools:lookups});
+    assert.equal((await res.json()).choices[0].message.content,"OK");
+    const [a,b] = s.log().map(x=>x.files[0][1]);
+    assert.equal(a.length,b.length);
+    assert.notEqual(a,b);
+    const plain = text=>text.replace(/\n\[READ-CHECK[^\n]*\]\n/g,"");
+    assert.equal(plain(a),plain(b));
+    assert.equal(plain(b).includes("[Read: consecutive"),compactToolResults);
+    assert.equal(plain(b).includes(result),!compactToolResults);
+    assert.match(s.log()[1].input,/CORRECTION/);
+    const [first,retry] = runsOf(s.dir);
+    assert.equal(retry.readCheck,"ok");
+    assert.equal(retry.missingReadChecks,0);
+    assert.equal(retry.contextPages,first.contextPages);
+    assert.equal(retry.toolResultSavedChars,first.toolResultSavedChars);
+    if (compactToolResults) assert.ok(retry.toolResultSavedChars>10000);
+    const data=JSON.parse(inflateSync(fs.readFileSync(fakeOptions(s.dir).sessionStore)));
+    assert.ok(data.strings.includes(result));
+  }
+});
+
+test("read retry: a failed incremental attachment rebuilds all earlier batches with no cross-thread references", async () => {
+  const value="unique-result-".repeat(100);
+  const rows = Array.from({length:6000},(_,i)=>`${i+1}\tfull history line ${i}`).join("\n");
+  const messages=[user("go")], seen=[];
+  const cli = {async run({files,text,resume}) {
+    seen.push({resume,input:[text,...files.map(f=>f.text)].join("\n")});
+    const n=seen.length;
+    const read=files.length && n!==3?`READ: ${files[0].marks.join(",")}\n`:"";
+    const answer=n===1?lookupBlock("a"):n===2?lookupBlock("b","c"):n===3?"invalid":"ok";
+    return {threadId:resume??`t${n}`,answer:read+answer};
+  }};
+  const chat=createChat({cli,models:async()=>[{id:"m",efforts:[]}],limitOf:()=>500000});
+  const ask=async()=> (await (await chat({model:"m",messages,tools:lookups})).json()).choices[0].message;
+  const one=await ask();
+  messages.push(one,returned(one,0,value));
+  const two=await ask();
+  messages.push(two,returned(two,0,value),returned(two,1,rows));
+  assert.equal((await ask()).content,"ok");
+  assert.deepEqual(seen.map(x=>x.resume),[undefined,"t1","t1",undefined]);
+  assert.match(seen[2].input,/immediately preceding/);
+  assert.doesNotMatch(seen[3].input,/immediately preceding/);
+  assert.ok(seen[3].input.includes(value));
+  assert.match(seen[3].input,/\[Read: consecutive/);
+  assert.match(seen[3].input,/full history line 5999/);
+});
 
 test("tool planning: one validated parallel batch, focused ranges, then only missing facts", async (t) => {
   const s = await setup(t, [{ answer: lookupBlock("a", "b", "a") }, { answer: lookupBlock("c") }, { answer: "done" }]);

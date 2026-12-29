@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.11.3
+
+- 修复 Desktop 已登记的 ID 变更、项目内目录变化和工具回传同时发生时的续接。支持与正文合并的环境提醒，核对 `Edit` 的可选默认值及整批工具结果。
+- 对识别出的 Claude 原生压缩请求保留原协议。云端违规工具、附件校验等失败不再触发插件自动纠错重发，15 秒内拒绝重复提交相同的失败请求。
+- Resume after a documented Desktop ID change coincides with a shell move and returned tools. Verify joined environment reminders, the optional `Edit` default and the full result batch.
+- Keep the native Claude compaction protocol. Skip automatic correction following blocked cloud actions and validation failures; suppress identical retries for 15 seconds.
+
+## 0.11.2
+
+- 取消插件默认的 200 万字符硬上限。`contextChars` 省略或为 `0` 时不限制，正整数仍可主动限制。保留客户端的上下文估算、压缩请求、历史和工具协议。
+- 支持同一 Desktop 项目中已登记子目录之间的切换和返回，核验目录变更与整批工具结果后再续接。明确长附件中的历史命令只供参考。
+- Remove the default two-million-character cutoff. Omit `contextChars` or set it to zero for no local cap. Positive limits remain available. Keep the client's planning estimate, compaction requests, history and tool protocol.
+- Resume across verified moves between registered Desktop subfolders, including returns. Check the environment change and the entire tool batch. Distinguish past commands in long attachments from current requests.
+
+## 0.11.1
+
+- 支持在升级程序协调的热更新期间分开写入会话缓存。旧宿主退出后，合并双方的回答、占用状态和中止记录。保留原有并发设置。
+- During a coordinated hot update, the incoming host writes session changes separately. Once the old host exits, merge replies, claims and interruption records from both hosts. Concurrency settings stay unchanged.
+
+## 0.11.0
+
+- 有明确标识的正常会话默认可续接最长 24 小时（`sessionHours`）。间隔超过一小时或 Desktop 更换会话 ID 后，先核对账号和原云端线程。中止恢复仍限两小时。
+- Windows Claude Desktop 的 Code 标签页更换 ID 时，支持依据本机 Desktop 的直接关联记录续接原会话。仅限同一项目的主代理、上一轮完整历史与工具调用匹配、原线程尚未被使用的情况。`resumeDesktop: false` 可关闭。
+- 同一 Desktop 主代理执行工具后进入项目内已登记的子目录时，核对项目根目录、环境变更和整批工具结果后可续接，保留工作目录变化。
+- 完整重读时重新压缩工具结果，不引用上次请求的输出。流式提示显示计划页数、读取完成次数和纠错原因。报错与可选日志区分校验行缺失、格式错误、校验码不符以及搜索后读取不足。
+- Keep identified checkpoints eligible for up to 24 hours (`sessionHours`). Verify the exact private thread after an hour or a Desktop ID change. Interrupted recovery keeps its two-hour window.
+- On Windows, follow a direct local Claude Desktop Code session link only for a matching lead conversation, project, complete history and tool evidence. Disable this lookup with `resumeDesktop: false`.
+- Keep the same Desktop lead session when tools move its shell into a registered project subfolder, after verifying the project root, environment change and complete result batch.
+- Preserve self-contained result compaction during a full correction. Report planned pages, completed reads and distinct verification failures in progress notices, errors and optional diagnostics.
+
 ## 0.10.1
 
 - 取消插件默认的两个并发名额限制，同时移除向 Magpie 声明的每账号上限。`maxConcurrent` 省略或设为 `0` 时不限并发，仍可手动指定正整数。保留按账号核验积分、限流冷却和取消请求的行为。
